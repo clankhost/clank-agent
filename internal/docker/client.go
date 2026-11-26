@@ -471,9 +471,10 @@ func (m *Manager) FindAllContainersByLabel(ctx context.Context, key, value strin
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
 		result = append(result, ContainerRef{
-			ID:    c.ID,
-			Name:  name,
-			State: c.State,
+			ID:     c.ID,
+			Name:   name,
+			State:  c.State,
+			Labels: c.Labels,
 		})
 	}
 	return result, nil

@@ -46,6 +46,7 @@ func (f *fakeReplicaDocker) FindAllContainersByLabel(ctx context.Context, key, v
 	var out []docker.ContainerRef
 	for id, c := range f.containers {
 		if f.labels[id][key] == value {
+			c.Labels = f.labels[id]
 			out = append(out, c)
 		}
 	}
@@ -106,9 +107,10 @@ func (f *fakeReplicaDocker) RunContainer(ctx context.Context, opts docker.RunOpt
 	f.runOpts = append(f.runOpts, recorded)
 
 	f.containers[id] = docker.ContainerRef{
-		ID:    id,
-		Name:  opts.Name,
-		State: "running",
+		ID:     id,
+		Name:   opts.Name,
+		State:  "running",
+		Labels: lblsCopy,
 	}
 	f.labels[id] = lblsCopy
 	return id, nil
@@ -151,38 +153,42 @@ func (f *fakeReplicaDocker) StopAndRemove(ctx context.Context, containerID strin
 	return nil
 }
 
-func TestExtractReplicasAndSanitizeEnv(t *testing.T) {
+func TestExtractControlEnvAndSanitize(t *testing.T) {
 	raw := map[string]string{
-		"APP_ENV":          "production",
-		"__CLANK_REPLICAS": "4",
-		"__CLANK_INTERNAL": "secret-flag",
+		"APP_ENV":            "production",
+		"__CLANK_REPLICAS":   "4",
+		"__CLANK_SERVICE_ID": "svc-1234",
+		"__CLANK_INTERNAL":   "secret-flag",
+		"__clank_lowercase":  "strip-me-too",
 	}
-	n, clean := extractReplicasAndSanitizeEnv(raw)
+	n, serviceID, clean := extractControlEnvAndSanitize(raw)
 	if n != 4 {
 		t.Fatalf("expected replicas=4, got %d", n)
+	}
+	if serviceID != "svc-1234" {
+		t.Fatalf("expected serviceID=svc-1234, got %q", serviceID)
 	}
 	if clean["APP_ENV"] != "production" {
 		t.Fatalf("expected APP_ENV preserved, got %q", clean["APP_ENV"])
 	}
-	if _, ok := clean["__CLANK_REPLICAS"]; ok {
-		t.Fatal("__CLANK_REPLICAS must be stripped from runtime env")
-	}
-	if _, ok := clean["__CLANK_INTERNAL"]; ok {
-		t.Fatal("__CLANK_* internal keys must be stripped from runtime env")
+	for _, forbidden := range []string{"__CLANK_REPLICAS", "__CLANK_SERVICE_ID", "__CLANK_INTERNAL", "__clank_lowercase"} {
+		if _, ok := clean[forbidden]; ok {
+			t.Fatalf("%s must be stripped from runtime env", forbidden)
+		}
 	}
 	// Original map must not be mutated
-	if raw["__CLANK_REPLICAS"] != "4" {
+	if raw["__CLANK_REPLICAS"] != "4" || raw["__CLANK_SERVICE_ID"] != "svc-1234" {
 		t.Fatal("input env map should not be mutated")
 	}
 
 	// Clamping checks
-	if got, _ := extractReplicasAndSanitizeEnv(map[string]string{"__CLANK_REPLICAS": "99"}); got != 10 {
+	if got, _, _ := extractControlEnvAndSanitize(map[string]string{"__CLANK_REPLICAS": "99"}); got != 10 {
 		t.Fatalf("expected upper clamp to 10, got %d", got)
 	}
-	if got, _ := extractReplicasAndSanitizeEnv(map[string]string{"__CLANK_REPLICAS": "0"}); got != 1 {
+	if got, _, _ := extractControlEnvAndSanitize(map[string]string{"__CLANK_REPLICAS": "0"}); got != 1 {
 		t.Fatalf("expected lower clamp to 1, got %d", got)
 	}
-	if got, _ := extractReplicasAndSanitizeEnv(map[string]string{"__CLANK_REPLICAS": "invalid"}); got != 1 {
+	if got, _, _ := extractControlEnvAndSanitize(map[string]string{"__CLANK_REPLICAS": "invalid"}); got != 1 {
 		t.Fatalf("expected fallback to 1 for invalid value, got %d", got)
 	}
 }
@@ -455,5 +461,96 @@ func TestDeployMultiReplicaRollsBackAllNewReplicasWhenReplica2FailsHealthCheck(t
 	}
 	if _, ok := fake.containers["old-healthy-0002"]; !ok {
 		t.Fatal("old-healthy-0002 must remain running")
+	}
+}
+
+func TestDeployMultiReplicaScopedByServiceIDDoesNotSweepOtherProject(t *testing.T) {
+	ip, port, srv := startHealthTestServer(t)
+
+	fake := &fakeReplicaDocker{
+		containers: map[string]docker.ContainerRef{
+			"svc-a-old-000001": {ID: "svc-a-old-000001", Name: "clank-api-old-a-r0", State: "running"},
+			"svc-b-live-00001": {ID: "svc-b-live-00001", Name: "clank-api-projb-r0", State: "running"},
+			"svc-b-live-00002": {ID: "svc-b-live-00002", Name: "clank-api-projb-r1", State: "running"},
+		},
+		labels: map[string]map[string]string{
+			"svc-a-old-000001": {
+				"clank.service_slug":    "api",
+				"clank.service_id":      "svc-a",
+				"clank.project_network": "clank-proj-a",
+			},
+			"svc-b-live-00001": {
+				"clank.service_slug":    "api",
+				"clank.service_id":      "svc-b",
+				"clank.project_network": "clank-proj-b",
+			},
+			"svc-b-live-00002": {
+				"clank.service_slug":    "api",
+				"clank.service_id":      "svc-b",
+				"clank.project_network": "clank-proj-b",
+			},
+		},
+		defaultIP: ip,
+	}
+
+	d := &Deployer{
+		docker:              fake,
+		traefikEndpoint:     srv.URL,
+		traefikReadyTimeout: time.Second,
+		traefikPollInterval: 10 * time.Millisecond,
+		crashCheckDelay:     -1,
+		cutoverDelay:        -1,
+	}
+
+	_, err := d.Deploy(context.Background(), DeployOpts{
+		DeploymentID:   "dep-proj-a-2",
+		ServiceSlug:    "api",
+		ImageTag:       "clank-api:v2",
+		Port:           port,
+		ProjectNetwork: "clank-proj-a",
+		Env: map[string]string{
+			"APP_ENV":            "prod",
+			"__CLANK_REPLICAS":   "2",
+			"__CLANK_SERVICE_ID": "svc-a",
+		},
+		Domains: []string{"api-a.example.com"},
+		HealthConfig: HealthConfig{
+			Path:           "/health",
+			Retries:        1,
+			TimeoutSeconds: 2,
+		},
+	}, func(status, message, containerID, containerName string) {})
+	if err != nil {
+		t.Fatalf("Multi-replica Deploy failed: %v", err)
+	}
+
+	if len(fake.runOpts) != 2 {
+		t.Fatalf("expected 2 replicas started, got %d", len(fake.runOpts))
+	}
+	for i, ro := range fake.runOpts {
+		if _, leaked := ro.Env["__CLANK_SERVICE_ID"]; leaked {
+			t.Fatalf("replica %d leaked __CLANK_SERVICE_ID in runtime env", i)
+		}
+		if _, leaked := ro.Env["__CLANK_REPLICAS"]; leaked {
+			t.Fatalf("replica %d leaked __CLANK_REPLICAS in runtime env", i)
+		}
+		if ro.Labels["clank.service_id"] != "svc-a" {
+			t.Fatalf("replica %d expected label clank.service_id=svc-a, got %q", i, ro.Labels["clank.service_id"])
+		}
+		if ro.Labels["clank.project_network"] != "clank-proj-a" {
+			t.Fatalf("replica %d expected label clank.project_network=clank-proj-a, got %q", i, ro.Labels["clank.project_network"])
+		}
+	}
+
+	// Only svc-a's old container should have been swept
+	if len(fake.stoppedIDs) != 1 || fake.stoppedIDs[0] != "svc-a-old-000001" {
+		t.Fatalf("expected only svc-a-old-000001 swept, got %v", fake.stoppedIDs)
+	}
+	// Project B's containers with identical slug "api" must remain untouched
+	if _, ok := fake.containers["svc-b-live-00001"]; !ok {
+		t.Fatal("svc-b-live-00001 from another project must NOT be swept")
+	}
+	if _, ok := fake.containers["svc-b-live-00002"]; !ok {
+		t.Fatal("svc-b-live-00002 from another project must NOT be swept")
 	}
 }

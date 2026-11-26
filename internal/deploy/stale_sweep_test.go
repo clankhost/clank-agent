@@ -14,14 +14,15 @@ import (
 )
 
 type fakeDeployDocker struct {
-	mu                sync.Mutex
-	containers        map[string]docker.ContainerRef
-	labels            map[string]map[string]string
-	stoppedIDs        []string
-	stoppedBeforeRun  []string
-	runCalled         bool
-	newContainerID    string
-	containerIP       string
+	mu               sync.Mutex
+	containers       map[string]docker.ContainerRef
+	labels           map[string]map[string]string
+	runOpts          []docker.RunOpts
+	stoppedIDs       []string
+	stoppedBeforeRun []string
+	runCalled        bool
+	newContainerID   string
+	containerIP      string
 }
 
 func (f *fakeDeployDocker) EnsureNetwork(ctx context.Context, name string) error { return nil }
@@ -43,6 +44,7 @@ func (f *fakeDeployDocker) FindAllContainersByLabel(ctx context.Context, key, va
 	var out []docker.ContainerRef
 	for id, c := range f.containers {
 		if f.labels[id][key] == value {
+			c.Labels = f.labels[id]
 			out = append(out, c)
 		}
 	}
@@ -87,14 +89,23 @@ func (f *fakeDeployDocker) RunContainer(ctx context.Context, opts docker.RunOpts
 	defer f.mu.Unlock()
 	f.runCalled = true
 	id := f.newContainerID
-	f.containers[id] = docker.ContainerRef{
-		ID:    id,
-		Name:  opts.Name,
-		State: "running",
+	envCopy := make(map[string]string, len(opts.Env))
+	for k, v := range opts.Env {
+		envCopy[k] = v
 	}
 	lbls := make(map[string]string, len(opts.Labels))
 	for k, v := range opts.Labels {
 		lbls[k] = v
+	}
+	recorded := opts
+	recorded.Env = envCopy
+	recorded.Labels = lbls
+	f.runOpts = append(f.runOpts, recorded)
+	f.containers[id] = docker.ContainerRef{
+		ID:     id,
+		Name:   opts.Name,
+		State:  "running",
+		Labels: lbls,
 	}
 	f.labels[id] = lbls
 	return id, nil
@@ -275,5 +286,177 @@ func TestDeployRecreateVolumeServiceSweepsAllStaleContainers(t *testing.T) {
 	}
 	if len(remaining) != 1 || remaining[0].ID != "new-db-000000001" {
 		t.Fatalf("expected only new-db-000000001 remaining for db, got: %+v", remaining)
+	}
+}
+
+func TestDeploySingleReplicaScopedByServiceIDDoesNotSweepOtherProject(t *testing.T) {
+	ip, port, srv := startHealthTestServer(t)
+
+	for _, tc := range []struct {
+		name    string
+		volumes []docker.VolumeMount
+	}{
+		{name: "blue_green", volumes: nil},
+		{name: "recreate_volume", volumes: []docker.VolumeMount{{Name: "clank-api-data", MountPath: "/data"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeDeployDocker{
+				containers: map[string]docker.ContainerRef{
+					"svc-a-old-000001": {ID: "svc-a-old-000001", Name: "clank-api-old-a", State: "running"},
+					"svc-b-live-00001": {ID: "svc-b-live-00001", Name: "clank-api-live-b", State: "running"},
+				},
+				labels: map[string]map[string]string{
+					"svc-a-old-000001": {
+						"clank.service_slug":    "api",
+						"clank.service_id":      "svc-a",
+						"clank.project_network": "clank-proj-a",
+					},
+					"svc-b-live-00001": {
+						"clank.service_slug":    "api",
+						"clank.service_id":      "svc-b",
+						"clank.project_network": "clank-proj-b",
+					},
+				},
+				newContainerID: "svc-a-new-000002",
+				containerIP:    ip,
+			}
+
+			d := &Deployer{
+				docker:              fake,
+				traefikEndpoint:     srv.URL,
+				traefikReadyTimeout: time.Second,
+				traefikPollInterval: 10 * time.Millisecond,
+				crashCheckDelay:     -1,
+				cutoverDelay:        -1,
+			}
+
+			_, err := d.Deploy(context.Background(), DeployOpts{
+				DeploymentID:   "dep-svca-001",
+				ServiceSlug:    "api",
+				ImageTag:       "clank-api:v2",
+				Port:           port,
+				ProjectNetwork: "clank-proj-a",
+				Volumes:        tc.volumes,
+				Env: map[string]string{
+					"APP_ENV":            "prod",
+					"__CLANK_SERVICE_ID": "svc-a",
+				},
+				Domains: []string{"api-a.example.com"},
+				HealthConfig: HealthConfig{
+					Path:           "/health",
+					Retries:        1,
+					TimeoutSeconds: 2,
+				},
+			}, func(status, message, containerID, containerName string) {})
+			if err != nil {
+				t.Fatalf("Deploy failed: %v", err)
+			}
+
+			if len(fake.runOpts) != 1 {
+				t.Fatalf("expected 1 container started, got %d", len(fake.runOpts))
+			}
+			ro := fake.runOpts[0]
+			if _, leaked := ro.Env["__CLANK_SERVICE_ID"]; leaked {
+				t.Fatal("__CLANK_SERVICE_ID must be stripped from runtime container env")
+			}
+			if ro.Labels["clank.service_id"] != "svc-a" {
+				t.Fatalf("expected clank.service_id=svc-a, got %q", ro.Labels["clank.service_id"])
+			}
+			if ro.Labels["clank.project_network"] != "clank-proj-a" {
+				t.Fatalf("expected clank.project_network=clank-proj-a, got %q", ro.Labels["clank.project_network"])
+			}
+
+			// Only svc-a's old container should be swept
+			if len(fake.stoppedIDs) != 1 || fake.stoppedIDs[0] != "svc-a-old-000001" {
+				t.Fatalf("expected only svc-a-old-000001 swept, got %v", fake.stoppedIDs)
+			}
+			// svc-b's container with identical slug "api" must remain running
+			if _, ok := fake.containers["svc-b-live-00001"]; !ok {
+				t.Fatal("svc-b-live-00001 from another project must NOT be swept")
+			}
+			if _, ok := fake.containers["svc-a-new-000002"]; !ok {
+				t.Fatal("svc-a-new-000002 must be running")
+			}
+		})
+	}
+}
+
+func TestDeployScopedSweepUpgradesLegacyContainersAndRespectsProjectNetwork(t *testing.T) {
+	ip, port, srv := startHealthTestServer(t)
+
+	fake := &fakeDeployDocker{
+		containers: map[string]docker.ContainerRef{
+			"legacy-unscoped-01": {ID: "legacy-unscoped-01", Name: "clank-api-legacy1", State: "running"},
+			"legacy-samenet-02":  {ID: "legacy-samenet-02", Name: "clank-api-legacy2", State: "running"},
+			"legacy-othernet-03": {ID: "legacy-othernet-03", Name: "clank-api-legacy3", State: "running"},
+			"other-service-04":   {ID: "other-service-04", Name: "clank-api-other", State: "running"},
+		},
+		labels: map[string]map[string]string{
+			"legacy-unscoped-01": {
+				"clank.service_slug": "api",
+			},
+			"legacy-samenet-02": {
+				"clank.service_slug":    "api",
+				"clank.project_network": "clank-proj-a",
+			},
+			"legacy-othernet-03": {
+				"clank.service_slug":    "api",
+				"clank.project_network": "clank-proj-b",
+			},
+			"other-service-04": {
+				"clank.service_slug":    "api",
+				"clank.service_id":      "svc-b",
+				"clank.project_network": "clank-proj-b",
+			},
+		},
+		newContainerID: "svc-a-upgraded-01",
+		containerIP:    ip,
+	}
+
+	d := &Deployer{
+		docker:              fake,
+		traefikEndpoint:     srv.URL,
+		traefikReadyTimeout: time.Second,
+		traefikPollInterval: 10 * time.Millisecond,
+		crashCheckDelay:     -1,
+		cutoverDelay:        -1,
+	}
+
+	_, err := d.Deploy(context.Background(), DeployOpts{
+		DeploymentID:   "dep-upgrade-1",
+		ServiceSlug:    "api",
+		ImageTag:       "clank-api:v2",
+		Port:           port,
+		ProjectNetwork: "clank-proj-a",
+		Env: map[string]string{
+			"__CLANK_SERVICE_ID": "svc-a",
+		},
+		Domains: []string{"api-a.example.com"},
+		HealthConfig: HealthConfig{
+			Path:           "/health",
+			Retries:        1,
+			TimeoutSeconds: 2,
+		},
+	}, func(status, message, containerID, containerName string) {})
+	if err != nil {
+		t.Fatalf("Deploy failed: %v", err)
+	}
+
+	// Both legacy containers without a conflicting project_network must be swept
+	if _, ok := fake.containers["legacy-unscoped-01"]; ok {
+		t.Fatal("legacy container without clank.service_id should be swept on upgrade")
+	}
+	if _, ok := fake.containers["legacy-samenet-02"]; ok {
+		t.Fatal("legacy container on matching project_network should be swept on upgrade")
+	}
+	// Containers belonging to another project network or service_id must NOT be swept
+	if _, ok := fake.containers["legacy-othernet-03"]; !ok {
+		t.Fatal("legacy container on different clank.project_network must NOT be swept")
+	}
+	if _, ok := fake.containers["other-service-04"]; !ok {
+		t.Fatal("container with different clank.service_id must NOT be swept")
+	}
+	if _, ok := fake.containers["svc-a-upgraded-01"]; !ok {
+		t.Fatal("newly deployed container must remain running")
 	}
 }

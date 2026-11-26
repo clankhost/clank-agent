@@ -74,8 +74,8 @@ func TestFindAllContainersByLabel(t *testing.T) {
 			sawFilters = r.URL.Query().Get("filters")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[
-				{"Id":"cid-111111111111","Names":["/clank-api-1"],"State":"running"},
-				{"Id":"cid-222222222222","Names":["/clank-api-2"],"State":"exited"}
+				{"Id":"cid-111111111111","Names":["/clank-api-1"],"State":"running","Labels":{"clank.service_slug":"api","clank.service_id":"svc-a"}},
+				{"Id":"cid-222222222222","Names":["/clank-api-2"],"State":"exited","Labels":{"clank.service_slug":"api"}}
 			]`))
 			return
 		}
@@ -95,10 +95,10 @@ func TestFindAllContainersByLabel(t *testing.T) {
 	if len(refs) != 2 {
 		t.Fatalf("expected 2 containers, got %d", len(refs))
 	}
-	if refs[0].ID != "cid-111111111111" || refs[0].Name != "clank-api-1" || refs[0].State != "running" {
+	if refs[0].ID != "cid-111111111111" || refs[0].Name != "clank-api-1" || refs[0].State != "running" || refs[0].Labels["clank.service_id"] != "svc-a" {
 		t.Fatalf("unexpected ref[0]: %+v", refs[0])
 	}
-	if refs[1].ID != "cid-222222222222" || refs[1].Name != "clank-api-2" || refs[1].State != "exited" {
+	if refs[1].ID != "cid-222222222222" || refs[1].Name != "clank-api-2" || refs[1].State != "exited" || refs[1].Labels["clank.service_slug"] != "api" {
 		t.Fatalf("unexpected ref[1]: %+v", refs[1])
 	}
 }

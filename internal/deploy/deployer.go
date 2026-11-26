@@ -310,11 +310,13 @@ const (
 	maxReplicas = 10
 )
 
-// extractReplicasAndSanitizeEnv parses the internal __CLANK_REPLICAS control key
-// (default 1, clamped to 1..10) and returns a fresh environment map with all
-// internal __CLANK_* keys stripped so they never leak into runtime containers.
-func extractReplicasAndSanitizeEnv(rawEnv map[string]string) (int, map[string]string) {
+// extractControlEnvAndSanitize parses internal __CLANK_* control keys
+// (__CLANK_REPLICAS default 1 clamped to 1..10, and __CLANK_SERVICE_ID)
+// and returns a fresh environment map with all internal __CLANK_* keys
+// stripped so they never leak into runtime containers.
+func extractControlEnvAndSanitize(rawEnv map[string]string) (int, string, map[string]string) {
 	replicas := minReplicas
+	serviceID := ""
 	if rawEnv != nil {
 		if raw, ok := rawEnv["__CLANK_REPLICAS"]; ok {
 			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
@@ -326,33 +328,63 @@ func extractReplicasAndSanitizeEnv(rawEnv map[string]string) (int, map[string]st
 				replicas = n
 			}
 		}
+		if raw, ok := rawEnv["__CLANK_SERVICE_ID"]; ok {
+			serviceID = strings.TrimSpace(raw)
+		}
 	}
 
 	cleanEnv := make(map[string]string, len(rawEnv))
 	for k, v := range rawEnv {
-		if strings.HasPrefix(k, "__CLANK_") {
+		if strings.HasPrefix(strings.ToUpper(k), "__CLANK_") {
 			continue
 		}
 		cleanEnv[k] = v
 	}
-	return replicas, cleanEnv
+	return replicas, serviceID, cleanEnv
 }
 
-// sweepStaleContainers stops and removes all containers matching
-// clank.service_slug=<serviceSlug> except keepContainerID (when non-empty).
+// containerBelongsToService reports whether a candidate container (already
+// matched by clank.service_slug) belongs to the deploying service/project and
+// is safe to sweep. Containers belonging to a different clank.service_id (or
+// legacy containers on a different clank.project_network) are skipped so two
+// projects sharing a service slug on the same agent host never kill each other.
+func containerBelongsToService(c docker.ContainerRef, serviceID, projectNetwork string) bool {
+	if serviceID != "" {
+		if candServiceID := c.Labels["clank.service_id"]; candServiceID != "" {
+			return candServiceID == serviceID
+		}
+		// Legacy pre-v0.6.83 container without clank.service_id:
+		// guard by project_network if present, otherwise sweep for seamless upgrade.
+		if candNet := c.Labels["clank.project_network"]; candNet != "" && candNet != projectNetwork {
+			return false
+		}
+		return true
+	}
+	if projectNetwork != "" {
+		if candNet := c.Labels["clank.project_network"]; candNet != "" && candNet != projectNetwork {
+			return false
+		}
+	}
+	return true
+}
+
+// sweepStaleContainers stops and removes all containers belonging to this
+// service (matching clank.service_slug=<serviceSlug> and scoped by serviceID /
+// projectNetwork) except keepContainerID (when non-empty).
 // Returns the number of stale containers removed.
-func (d *Deployer) sweepStaleContainers(ctx context.Context, serviceSlug, keepContainerID string) int {
+func (d *Deployer) sweepStaleContainers(ctx context.Context, serviceSlug, serviceID, projectNetwork, keepContainerID string) int {
 	var keepIDs map[string]struct{}
 	if keepContainerID != "" {
 		keepIDs = map[string]struct{}{keepContainerID: {}}
 	}
-	return d.sweepStaleContainersExcept(ctx, serviceSlug, keepIDs)
+	return d.sweepStaleContainersExcept(ctx, serviceSlug, serviceID, projectNetwork, keepIDs)
 }
 
-// sweepStaleContainersExcept stops and removes all containers matching
-// clank.service_slug=<serviceSlug> whose ID is not in keepIDs.
+// sweepStaleContainersExcept stops and removes all containers belonging to this
+// service (matching clank.service_slug=<serviceSlug> and scoped by serviceID /
+// projectNetwork) whose ID is not in keepIDs.
 // Returns the number of stale containers removed.
-func (d *Deployer) sweepStaleContainersExcept(ctx context.Context, serviceSlug string, keepIDs map[string]struct{}) int {
+func (d *Deployer) sweepStaleContainersExcept(ctx context.Context, serviceSlug, serviceID, projectNetwork string, keepIDs map[string]struct{}) int {
 	containers, err := d.docker.FindAllContainersByLabel(ctx, "clank.service_slug", serviceSlug)
 	if err != nil {
 		log.Printf("Warning: could not list containers for stale cleanup (%s): %v", serviceSlug, err)
@@ -362,6 +394,11 @@ func (d *Deployer) sweepStaleContainersExcept(ctx context.Context, serviceSlug s
 	removed := 0
 	for _, c := range containers {
 		if _, keep := keepIDs[c.ID]; keep {
+			continue
+		}
+		if !containerBelongsToService(c, serviceID, projectNetwork) {
+			log.Printf("Skipping container %s (%s) during sweep for %s: belongs to another service/project (service_id=%q, project_network=%q)",
+				c.Name, shortID(c.ID, 12), serviceSlug, c.Labels["clank.service_id"], c.Labels["clank.project_network"])
 			continue
 		}
 		log.Printf("Stopping stale container %s (%s) for service %s", c.Name, shortID(c.ID, 12), serviceSlug)
@@ -381,9 +418,9 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	result := &DeployResult{EffectivePort: opts.Port}
 	onProgress("deploying", "Starting deployment...", "", "")
 
-	// Extract desired replica count from internal control env var and strip all
-	// __CLANK_* keys so they never leak into runtime container environments.
-	replicas, cleanEnv := extractReplicasAndSanitizeEnv(opts.Env)
+	// Extract internal control env vars (__CLANK_REPLICAS, __CLANK_SERVICE_ID)
+	// and strip all __CLANK_* keys so they never leak into runtime containers.
+	replicas, serviceID, cleanEnv := extractControlEnvAndSanitize(opts.Env)
 	opts.Env = cleanEnv
 
 	// Determine which network to start the container on.
@@ -396,13 +433,21 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		return result, fmt.Errorf("ensuring network: %w", err)
 	}
 
-	// Find all existing containers for this service slug (running and stopped).
+	// Find all existing containers for this service (running and stopped),
+	// scoped by clank.service_id / clank.project_network so another project's
+	// container with the same slug is never touched.
 	// Blue-green: keep old containers running until new passes health checks.
 	// Multi-replica deploys always keep old containers running until all new replicas are healthy.
 	// Recreate: stop & remove ALL old containers immediately (databases, volumes, no health path).
-	oldContainers, err := d.docker.FindAllContainersByLabel(ctx, "clank.service_slug", opts.ServiceSlug)
+	allSlugContainers, err := d.docker.FindAllContainersByLabel(ctx, "clank.service_slug", opts.ServiceSlug)
 	if err != nil {
 		log.Printf("Warning: could not search for old containers: %v", err)
+	}
+	var oldContainers []docker.ContainerRef
+	for _, c := range allSlugContainers {
+		if containerBelongsToService(c, serviceID, opts.ProjectNetwork) {
+			oldContainers = append(oldContainers, c)
+		}
 	}
 
 	useBlueGreen := (replicas > 1 || shouldBlueGreen(opts)) && len(oldContainers) > 0
@@ -499,9 +544,14 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	isHTTP := true
 	labels := generateTraefikLabels(opts.DeploymentID, opts.ServiceSlug, opts.Domains, effectivePort, opts.Endpoints, opts.LANIPs, isHTTP, opts.HealthConfig.Path)
 
-	// Tell Traefik which network to use for reaching this container
+	// Tell Traefik which network to use for reaching this container and tag
+	// service/project ownership labels for project-scoped container sweeps.
 	if opts.ProjectNetwork != "" {
 		labels["traefik.docker.network"] = opts.ProjectNetwork
+		labels["clank.project_network"] = opts.ProjectNetwork
+	}
+	if serviceID != "" {
+		labels["clank.service_id"] = serviceID
 	}
 
 	// Container name
@@ -600,6 +650,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		return d.deployMultiReplica(
 			ctx,
 			opts,
+			serviceID,
 			result,
 			primaryNetwork,
 			effectivePort,
@@ -839,7 +890,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 				case <-time.After(cutoverDelay):
 				}
 			}
-			if cleaned := d.sweepStaleContainers(ctx, opts.ServiceSlug, containerID); cleaned > 0 {
+			if cleaned := d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID); cleaned > 0 {
 				onProgress("deploying", "Traffic switched to new version", "", "")
 			}
 		}
@@ -1039,6 +1090,7 @@ type startedReplica struct {
 func (d *Deployer) deployMultiReplica(
 	ctx context.Context,
 	opts DeployOpts,
+	serviceID string,
 	result *DeployResult,
 	primaryNetwork string,
 	effectivePort int,
@@ -1318,7 +1370,7 @@ func (d *Deployer) deployMultiReplica(
 	for _, rep := range started {
 		keepIDs[rep.id] = struct{}{}
 	}
-	if cleaned := d.sweepStaleContainersExcept(ctx, opts.ServiceSlug, keepIDs); cleaned > 0 {
+	if cleaned := d.sweepStaleContainersExcept(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, keepIDs); cleaned > 0 {
 		onProgress("deploying", "Traffic switched to new version", "", "")
 	}
 
