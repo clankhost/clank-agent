@@ -55,24 +55,6 @@ func VerifySignature(fileHashHex, signatureHex string, pubKeyPEM []byte) error {
 	return nil
 }
 
-// HashAndVerify computes the SHA-256 of a file and verifies the ECDSA signature.
-func HashAndVerify(filePath, signatureHex string, pubKeyPEM []byte) (string, error) {
-	hash, err := fileSHA256(filePath)
-	if err != nil {
-		return "", fmt.Errorf("computing file hash: %w", err)
-	}
-
-	// Recompute as raw bytes for verification
-	hashBytes, _ := hex.DecodeString(hash)
-	_ = hashBytes // fileSHA256 returns hex, VerifySignature takes hex
-
-	if err := VerifySignature(hash, signatureHex, pubKeyPEM); err != nil {
-		return hash, err
-	}
-
-	return hash, nil
-}
-
 // signingKeyHash returns the SHA-256 fingerprint of the embedded public key
 // for logging/debugging purposes.
 func signingKeyFingerprint(pubKeyPEM []byte) string {

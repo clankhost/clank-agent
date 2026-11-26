@@ -324,19 +324,3 @@ func parseStats(body io.Reader) (*dockerStats, error) {
 	}
 	return &stats, nil
 }
-
-func calculateCPUPercent(stats *dockerStats) float64 {
-	cpuDelta := float64(stats.CPUStats.CPUUsage.TotalUsage - stats.PreCPUStats.CPUUsage.TotalUsage)
-	systemDelta := float64(stats.CPUStats.SystemCPUUsage - stats.PreCPUStats.SystemCPUUsage)
-
-	if systemDelta <= 0 || cpuDelta < 0 {
-		return 0
-	}
-
-	cpus := stats.CPUStats.OnlineCPUs
-	if cpus == 0 {
-		cpus = 1
-	}
-
-	return (cpuDelta / systemDelta) * float64(cpus) * 100.0
-}

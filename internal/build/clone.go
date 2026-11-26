@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 )
 
@@ -127,12 +126,4 @@ func CleanupCloneDir(dir string) {
 	if dir != "" {
 		_ = os.RemoveAll(dir)
 	}
-}
-
-// ResolveDockerfilePath returns the absolute Dockerfile path within the clone dir.
-func ResolveDockerfilePath(cloneDir, dockerfilePath string) string {
-	if dockerfilePath == "" {
-		dockerfilePath = "Dockerfile"
-	}
-	return filepath.Join(cloneDir, dockerfilePath)
 }

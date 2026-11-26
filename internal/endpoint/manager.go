@@ -20,11 +20,6 @@ func NewManager(providers ...Provider) *Manager {
 	return m
 }
 
-// Get returns the provider for the given name, or nil if not found.
-func (m *Manager) Get(name string) Provider {
-	return m.providers[name]
-}
-
 // HandleEnsure dispatches an ENSURE action to the appropriate provider.
 func (m *Manager) HandleEnsure(ctx context.Context, cfg ProviderConfig, providerName string) (*ProviderStatus, error) {
 	p := m.providers[providerName]

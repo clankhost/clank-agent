@@ -598,11 +598,3 @@ func envOrDefault(m map[string]string, key, fallback string) string {
 	}
 	return fallback
 }
-
-// truncate shortens a string to maxLen chars.
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
-}

@@ -11,7 +11,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 // Dial connects to the gRPC endpoint with the given transport credentials.
@@ -76,23 +75,6 @@ func tunnelHost(endpoint string) string {
 	return endpoint
 }
 
-// DialTunnel connects via standard TLS (system CA pool) for tunnel-mode
-// enrollment through Cloudflare Tunnel.
-func DialTunnel(endpoint string) (*grpc.ClientConn, error) {
-	target := tunnelTarget(endpoint)
-	host := tunnelHost(endpoint)
-	creds := credentials.NewTLS(&tls.Config{ServerName: host})
-	conn, err := grpc.NewClient(
-		"dns:///"+target,
-		grpc.WithTransportCredentials(creds),
-		grpc.WithAuthority(host),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("connecting to %s: %w", target, err)
-	}
-	return conn, nil
-}
-
 // DialTunnelWithAuth connects via standard TLS with a JWT bearer token
 // injected into every RPC call. Used by tunnel-mode agents for the
 // control connection (no mTLS, Cloudflare terminates TLS).
@@ -126,13 +108,4 @@ func (j *jwtCredentials) GetRequestMetadata(_ context.Context, _ ...string) (map
 
 func (j *jwtCredentials) RequireTransportSecurity() bool {
 	return true
-}
-
-// DialPlaintext connects without TLS. Only for local development.
-func DialPlaintext(endpoint string) (*grpc.ClientConn, error) {
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return nil, fmt.Errorf("connecting to %s: %w", endpoint, err)
-	}
-	return conn, nil
 }
