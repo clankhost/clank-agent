@@ -52,6 +52,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		return doctor.CheckCredentials(certDir, cfg.AuthMode, cfg.AuthToken, cfg.CredentialExpiresUnix, cfg.RenewalStatus, cfg.RenewalLastError)
 	})
 	runner.Add("grpc", func() doctor.CheckResult { return doctor.CheckGRPCConnectivity(grpcEndpoint) })
+	runner.Add("traefik", doctor.CheckTraefik)
 	runner.Add("systemd", doctor.CheckSystemdService)
 	runner.Add("tailscale", doctor.CheckTailscale)
 

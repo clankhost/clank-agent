@@ -997,16 +997,49 @@ func IsDockerAvailable() (bool, string) {
 	return true, version
 }
 
-// FindTraefikContainer returns the ID of the running Traefik container
-// (identified by the clank.traefik=true label), or empty string if not found.
+// FindTraefikContainer returns the ID of the running Traefik container,
+// looking up clank-traefik by exact container name first and falling back to
+// the clank.traefik=true label. Never caches container IDs.
 func (m *Manager) FindTraefikContainer(ctx context.Context) string {
-	containers, err := m.cli.ContainerList(ctx, container.ListOptions{
-		Filters: filters.NewArgs(filters.Arg("label", "clank.traefik=true")),
+	byName, err := m.cli.ContainerList(ctx, container.ListOptions{
+		Filters: filters.NewArgs(
+			filters.Arg("name", "^/"+traefikContainerName+"$"),
+			filters.Arg("status", "running"),
+		),
 	})
-	if err != nil || len(containers) == 0 {
+	if err == nil && len(byName) > 0 {
+		return byName[0].ID
+	}
+
+	byLabel, err := m.cli.ContainerList(ctx, container.ListOptions{
+		Filters: filters.NewArgs(
+			filters.Arg("label", "clank.traefik=true"),
+			filters.Arg("status", "running"),
+		),
+	})
+	if err != nil || len(byLabel) == 0 {
 		return ""
 	}
-	return containers[0].ID
+	return byLabel[0].ID
+}
+
+// NetworkHasOtherContainers reports whether a Docker network currently has any
+// running container attached other than excludeContainerID.
+func (m *Manager) NetworkHasOtherContainers(ctx context.Context, networkID, excludeContainerID string) (bool, error) {
+	inspect, err := m.cli.NetworkInspect(ctx, networkID, network.InspectOptions{})
+	if err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspecting network: %w", err)
+	}
+	for cid := range inspect.Containers {
+		if excludeContainerID != "" && cid == excludeContainerID {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // ListClankProjectNetworks returns all Docker networks whose name starts with "clank-project-".

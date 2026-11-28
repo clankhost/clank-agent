@@ -580,32 +580,55 @@ func (a *Agent) pruneOrphanedNetworks(ctx context.Context) {
 	}
 }
 
-// reconnectTraefikToProjectNetworks inspects all managed containers
-// and ensures Traefik is connected to each project network they use.
-// This recovers from Traefik restarts which lose dynamic network connections.
+// reconnectTraefikToProjectNetworks inspects all managed containers and all
+// clank-project-* networks with running containers, ensuring Traefik is
+// connected to each active project network. This recovers from Traefik restarts
+// which lose dynamic network connections.
 func (a *Agent) reconnectTraefikToProjectNetworks(ctx context.Context) {
 	traefikID := a.dockerMgr.FindTraefikContainer(ctx)
 	if traefikID == "" {
 		return
 	}
 
+	seen := map[string]bool{}
+	connect := func(netName string) {
+		if netName == "" || seen[netName] {
+			return
+		}
+		seen[netName] = true
+		if err := a.dockerMgr.ConnectToNetworkIfNeeded(ctx, traefikID, netName); err != nil {
+			log.Printf("Warning: could not reconnect Traefik to %s: %v", netName, err)
+		} else {
+			log.Printf("Traefik reconnected to project network %s", netName)
+		}
+	}
+
 	managed, err := a.dockerMgr.ListManagedContainers(ctx)
 	if err != nil {
 		log.Printf("Warning: could not list containers for Traefik reconnection: %v", err)
-		return
+	} else {
+		for _, c := range managed {
+			connect(c.Labels["traefik.docker.network"])
+			connect(c.Labels["clank.project_network"])
+		}
 	}
 
-	seen := map[string]bool{}
-	for _, c := range managed {
-		net, ok := c.Labels["traefik.docker.network"]
-		if !ok || net == "" || seen[net] {
+	networks, err := a.dockerMgr.ListClankProjectNetworks(ctx)
+	if err != nil {
+		log.Printf("Warning: could not list project networks for Traefik reconnection: %v", err)
+		return
+	}
+	for _, n := range networks {
+		if seen[n.Name] {
 			continue
 		}
-		seen[net] = true
-		if err := a.dockerMgr.ConnectToNetworkIfNeeded(ctx, traefikID, net); err != nil {
-			log.Printf("Warning: could not reconnect Traefik to %s: %v", net, err)
-		} else {
-			log.Printf("Traefik reconnected to project network %s", net)
+		hasContainers, err := a.dockerMgr.NetworkHasOtherContainers(ctx, n.ID, traefikID)
+		if err != nil {
+			log.Printf("Warning: could not inspect network %s for Traefik reconnection: %v", n.Name, err)
+			continue
+		}
+		if hasContainers {
+			connect(n.Name)
 		}
 	}
 }

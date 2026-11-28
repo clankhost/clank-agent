@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -350,4 +351,63 @@ func CheckTailscale() CheckResult {
 		Status:  OK,
 		Message: fmt.Sprintf("connected as %s (serve: %s)", hostname, serveStatus),
 	}
+}
+
+// EvaluateTraefikStatus translates an observed TraefikStatus (or inspection error)
+// into a diagnostic CheckResult. Extracted as a pure helper for unit testing.
+func EvaluateTraefikStatus(status *docker.TraefikStatus, inspectErr error) CheckResult {
+	if inspectErr != nil {
+		return CheckResult{
+			Status:  Error,
+			Message: fmt.Sprintf("cannot inspect clank-traefik: %v", inspectErr),
+			Fix:     "Ensure Docker is running and clank-agent can access the Docker socket",
+		}
+	}
+	if status == nil || status.ContainerID == "" {
+		return CheckResult{
+			Status:  Error,
+			Message: "clank-traefik container not found",
+			Fix:     "Restart clank-agent to bootstrap clank-traefik: sudo systemctl restart clank-agent",
+		}
+	}
+	if !status.Running {
+		return CheckResult{
+			Status:  Error,
+			Message: "clank-traefik container is not running",
+			Fix:     "Restart clank-agent to start clank-traefik: sudo systemctl restart clank-agent",
+		}
+	}
+
+	var missing []string
+	if !status.HasACMEChallenge || !status.HasACMEStorage {
+		missing = append(missing, "Let's Encrypt ACME resolver flags")
+	}
+	if !status.HasACMEMount {
+		missing = append(missing, "/acme volume mount")
+	}
+	if len(missing) > 0 {
+		return CheckResult{
+			Status:  Warn,
+			Message: fmt.Sprintf("clank-traefik running but missing %s", strings.Join(missing, " and ")),
+			Fix:     "Restart clank-agent to reconfigure clank-traefik with Let's Encrypt ACME and clank-acme:/acme: sudo systemctl restart clank-agent",
+		}
+	}
+
+	return CheckResult{
+		Status:  OK,
+		Message: "clank-traefik running with Let's Encrypt ACME (/acme mounted)",
+	}
+}
+
+// CheckTraefik verifies that clank-traefik is running with Let's Encrypt ACME
+// resolver flags and the /acme volume mount.
+func CheckTraefik() CheckResult {
+	mgr, err := docker.NewManager()
+	if err != nil {
+		return EvaluateTraefikStatus(nil, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	status, err := mgr.InspectTraefikConfig(ctx)
+	return EvaluateTraefikStatus(status, err)
 }

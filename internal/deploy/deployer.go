@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/clankhost/clank-agent/internal/docker"
+	"github.com/clankhost/clank-agent/internal/sysinfo"
 	"github.com/docker/docker/api/types/container"
 )
 
@@ -144,6 +145,8 @@ type DockerClient interface {
 	FindAllContainersByLabel(ctx context.Context, key, value string) ([]docker.ContainerRef, error)
 	FindContainerByName(ctx context.Context, name string) (string, string, error)
 	FindTraefikContainer(ctx context.Context) string
+	HasACME(ctx context.Context) bool
+	ReconfigureTraefikACME(ctx context.Context, publicIP string) error
 	ConnectToNetworkIfNeeded(ctx context.Context, containerID, networkName string) error
 	PullImage(ctx context.Context, img string, auth *docker.RegistryAuth, onLog func(string)) error
 	InspectImage(ctx context.Context, imageRef string) (*docker.ImageMeta, error)
@@ -246,7 +249,9 @@ var safeDomainRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9.\-]*[a-zA-Z0-9])?
 
 // waitForCompanions blocks until all companion containers are running and healthy.
 // Polls every 3s, times out after 120s. Returns nil if all companions are ready.
-func (d *Deployer) waitForCompanions(ctx context.Context, slugs []string, onProgress ProgressFunc, onLog func(string)) error {
+// When projectNetwork is non-empty, only matches companions on the same project
+// network (falling back to legacy containers that lack clank.project_network).
+func (d *Deployer) waitForCompanions(ctx context.Context, slugs []string, projectNetwork string, onProgress ProgressFunc, onLog func(string)) error {
 	if len(slugs) == 0 {
 		return nil
 	}
@@ -263,8 +268,36 @@ func (d *Deployer) waitForCompanions(ctx context.Context, slugs []string, onProg
 	for {
 		allReady := true
 		for _, slug := range slugs {
-			id, _, err := d.docker.FindContainerByLabel(ctx, "clank.service_slug", slug)
-			if err != nil || id == "" {
+			var id string
+			if projectNetwork != "" {
+				candidates, err := d.docker.FindAllContainersByLabel(ctx, "clank.service_slug", slug)
+				if err == nil {
+					var legacyID string
+					for _, c := range candidates {
+						if c.State != "running" {
+							continue
+						}
+						candNet := c.Labels["clank.project_network"]
+						if candNet == projectNetwork {
+							id = c.ID
+							break
+						}
+						if candNet == "" && legacyID == "" {
+							legacyID = c.ID
+						}
+					}
+					if id == "" {
+						id = legacyID
+					}
+				}
+			} else {
+				foundID, _, err := d.docker.FindContainerByLabel(ctx, "clank.service_slug", slug)
+				if err == nil {
+					id = foundID
+				}
+			}
+
+			if id == "" {
 				allReady = false
 				continue
 			}
@@ -297,6 +330,75 @@ func (d *Deployer) waitForCompanions(ctx context.Context, slugs []string, onProg
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+// traefikNamespace returns a deterministic, project-scoped prefix for container
+// names and Traefik router/service/middleware names so services with the same
+// slug in different projects never collide on the same agent host.
+func traefikNamespace(projectNetwork, serviceSlug, serviceID string) string {
+	if strings.HasPrefix(projectNetwork, "clank-project-") {
+		projSlug := strings.TrimPrefix(projectNetwork, "clank-project-")
+		if projSlug != "" {
+			return fmt.Sprintf("clank-%s-%s", projSlug, serviceSlug)
+		}
+	}
+	if serviceID != "" {
+		return fmt.Sprintf("clank-%s-%s", serviceSlug, shortID(serviceID, 8))
+	}
+	return "clank-" + serviceSlug
+}
+
+func needsTraefikACME(endpoints []EndpointInfo) bool {
+	for _, ep := range endpoints {
+		if ep.Provider == "public_direct" || ep.TLSMode == "lets_encrypt_http01" {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureTraefikACME ensures clank-traefik is running with Let's Encrypt ACME
+// flags and /acme mount, reconfiguring it if missing.
+func (d *Deployer) EnsureTraefikACME(ctx context.Context) error {
+	if d.docker == nil || d.docker.HasACME(ctx) {
+		return nil
+	}
+	log.Printf("Traefik is missing ACME configuration — reconfiguring...")
+	bindIP := sysinfo.CollectNetworkInfo().TraefikBindIP()
+	if err := d.docker.ReconfigureTraefikACME(ctx, bindIP); err != nil {
+		return fmt.Errorf("reconfiguring traefik for ACME: %w", err)
+	}
+	return nil
+}
+
+// ensureTraefikOnProjectNetwork looks up the current clank-traefik container
+// fresh and attaches it to projectNetwork if needed.
+func (d *Deployer) ensureTraefikOnProjectNetwork(ctx context.Context, projectNetwork string) {
+	if projectNetwork == "" || d.docker == nil {
+		return
+	}
+	traefikID := d.docker.FindTraefikContainer(ctx)
+	if traefikID == "" {
+		log.Printf("Warning: clank-traefik not found — cannot connect to project network %s", projectNetwork)
+		return
+	}
+	if err := d.docker.ConnectToNetworkIfNeeded(ctx, traefikID, projectNetwork); err != nil {
+		log.Printf("Warning: failed to connect Traefik to network %s: %v", projectNetwork, err)
+	} else {
+		log.Printf("Traefik connected to project network %s", projectNetwork)
+	}
+}
+
+// prepareTraefikForRouting reconciles Traefik ACME (when TLS endpoints require
+// it) and attaches the fresh clank-traefik container to the project network
+// before route-readiness probes run.
+func (d *Deployer) prepareTraefikForRouting(ctx context.Context, opts DeployOpts) {
+	if needsTraefikACME(opts.Endpoints) {
+		if err := d.EnsureTraefikACME(ctx); err != nil {
+			log.Printf("Warning: failed to ensure Traefik ACME: %v", err)
+		}
+	}
+	d.ensureTraefikOnProjectNetwork(ctx, opts.ProjectNetwork)
 }
 
 // shouldBlueGreen returns true when a deploy can safely run both old and new
@@ -539,10 +641,13 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		}
 	}
 
+	// Project-scoped namespace for container names and Traefik routers/services/middlewares.
+	ns := traefikNamespace(opts.ProjectNetwork, opts.ServiceSlug, serviceID)
+
 	// Generate Traefik labels using the effective port.
 	// isHTTP defaults to true (assume HTTP until probing proves otherwise).
 	isHTTP := true
-	labels := generateTraefikLabels(opts.DeploymentID, opts.ServiceSlug, opts.Domains, effectivePort, opts.Endpoints, opts.LANIPs, isHTTP, opts.HealthConfig.Path)
+	labels := generateTraefikLabelsWithNamespace(ns, opts.DeploymentID, opts.ServiceSlug, opts.Domains, effectivePort, opts.Endpoints, opts.LANIPs, isHTTP, opts.HealthConfig.Path)
 
 	// Tell Traefik which network to use for reaching this container and tag
 	// service/project ownership labels for project-scoped container sweeps.
@@ -555,21 +660,23 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	}
 
 	// Container name
-	containerName := fmt.Sprintf("clank-%s-%s", opts.ServiceSlug, shortID(opts.DeploymentID, 8))
+	containerName := fmt.Sprintf("%s-%s", ns, shortID(opts.DeploymentID, 8))
 
 	// Fast path: if a container with this exact name already exists and is
 	// running, this is a retry for the same deployment (stream broke before
-	// progress was delivered). Skip all work and report success immediately.
+	// progress was delivered). Ensure Traefik is wired up and report success.
 	if existingID, _, findErr := d.docker.FindContainerByName(ctx, containerName); findErr == nil && existingID != "" {
 		ci, inspErr := d.docker.InspectContainer(ctx, existingID)
 		if inspErr == nil && ci != nil && ci.State == "running" {
-			log.Printf("Container %s already running (id: %s) — reporting active immediately", containerName, existingID[:12])
+			log.Printf("Container %s already running (id: %s) — reporting active immediately", containerName, shortID(existingID, 12))
+			d.prepareTraefikForRouting(ctx, opts)
+			d.waitForTraefikReady(ctx, opts, opts.HealthConfig.Path, opts.OnLog)
 			result.Inspection = ci
 			// Get image digest if available
 			if digest, err := d.docker.GetImageDigest(ctx, opts.ImageTag); err == nil {
 				result.ImageDigest = digest
 			}
-			onProgress("active", "Container already running (reconnect fast path)", existingID[:12], containerName)
+			onProgress("active", "Container already running (reconnect fast path)", shortID(existingID, 12), containerName)
 			return result, nil
 		}
 	}
@@ -630,7 +737,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	// Wait for companion services to be running+healthy before starting.
 	// This ensures databases/caches are ready when the primary app starts.
 	if len(opts.CompanionSlugs) > 0 {
-		if err := d.waitForCompanions(ctx, opts.CompanionSlugs, onProgress, opts.OnLog); err != nil {
+		if err := d.waitForCompanions(ctx, opts.CompanionSlugs, opts.ProjectNetwork, onProgress, opts.OnLog); err != nil {
 			return result, fmt.Errorf("waiting for companions: %w", err)
 		}
 	}
@@ -644,12 +751,13 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	}
 
 	// Multi-replica deploy path (replicas > 1): start N containers, health-check
-	// every replica (rolling back all new replicas on any failure), wait for
-	// Traefik, then sweep stale containers outside the new replica ID set.
+	// every replica (rolling back all new replicas on any failure), sweep stale
+	// containers outside the new replica ID set, then wait for Traefik.
 	if replicas > 1 {
 		return d.deployMultiReplica(
 			ctx,
 			opts,
+			ns,
 			serviceID,
 			result,
 			primaryNetwork,
@@ -714,15 +822,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	}
 
 	// Connect Traefik to the project network so it can route to this container
-	if opts.ProjectNetwork != "" {
-		if traefikID := d.docker.FindTraefikContainer(ctx); traefikID != "" {
-			if err := d.docker.ConnectToNetworkIfNeeded(ctx, traefikID, opts.ProjectNetwork); err != nil {
-				log.Printf("Warning: failed to connect Traefik to network %s: %v", opts.ProjectNetwork, err)
-			} else {
-				log.Printf("Traefik connected to project network %s", opts.ProjectNetwork)
-			}
-		}
-	}
+	d.ensureTraefikOnProjectNetwork(ctx, opts.ProjectNetwork)
 
 	// === Phase A: Crash detection ===
 	// Wait 2s then check if the container immediately exited.
@@ -845,7 +945,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	// If primary port is TCP-only (not HTTP), regenerate labels without Traefik routing
 	if !isHTTP && primaryProtocol == "tcp" {
 		log.Printf("Primary port is TCP-only — disabling Traefik HTTP routing for this service")
-		newLabels := generateTraefikLabels(opts.DeploymentID, opts.ServiceSlug, opts.Domains, effectivePort, opts.Endpoints, opts.LANIPs, false, opts.HealthConfig.Path)
+		newLabels := generateTraefikLabelsWithNamespace(ns, opts.DeploymentID, opts.ServiceSlug, opts.Domains, effectivePort, opts.Endpoints, opts.LANIPs, false, opts.HealthConfig.Path)
 		if opts.ProjectNetwork != "" {
 			newLabels["traefik.docker.network"] = opts.ProjectNetwork
 		}
@@ -871,29 +971,32 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			}
 			return result, err
 		}
-		// Wait for Traefik to pick up the new container's Docker labels and
-		// settle routing before removing old containers or reporting active.
-		d.waitForTraefikReady(ctx, opts, hc.Path, opts.OnLog)
 
-		// Health check passed — sweep ALL stale containers for this service slug
-		// (keeping only the newly deployed containerID).
+		// Health check passed — sweep ALL stale containers for this service
+		// BEFORE waiting for Traefik route readiness so Traefik never observes
+		// two containers defining the same router name with conflicting Host rules.
 		if useBlueGreen {
 			cutoverDelay := d.cutoverDelay
 			if cutoverDelay == 0 {
 				cutoverDelay = 2 * time.Second
 			}
 			if cutoverDelay > 0 {
-				// Brief delay for Traefik to fully route to new container
+				// Brief delay before sweeping old container
 				select {
 				case <-ctx.Done():
 					return result, ctx.Err()
 				case <-time.After(cutoverDelay):
 				}
 			}
-			if cleaned := d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID); cleaned > 0 {
-				onProgress("deploying", "Traffic switched to new version", "", "")
-			}
 		}
+		if cleaned := d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID); cleaned > 0 {
+			onProgress("deploying", "Traffic switched to new version", "", "")
+		}
+
+		// Reconcile Traefik ACME + network attachment and wait for route readiness.
+		d.prepareTraefikForRouting(ctx, opts)
+		d.waitForTraefikReady(ctx, opts, hc.Path, opts.OnLog)
+
 		onProgress("active", fmt.Sprintf("Health check passed (attempt %d)", passedAttempt), shortID(containerID, 12), containerName)
 		return result, nil
 	}
@@ -909,14 +1012,18 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			if err != nil {
 				return result, err
 			}
+			d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+			d.prepareTraefikForRouting(ctx, opts)
 			d.waitForTraefikReady(ctx, opts, autoPath, opts.OnLog)
-			onProgress("active", fmt.Sprintf("Health check passed (attempt %d)", passedAttempt), containerID[:12], containerName)
+			onProgress("active", fmt.Sprintf("Health check passed (attempt %d)", passedAttempt), shortID(containerID, 12), containerName)
 			return result, nil
 		}
-		// HTTP but no health path found — wait briefly for Traefik then mark active
+		// HTTP but no health path found — sweep any stale containers, wait briefly for Traefik then mark active
+		d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+		d.prepareTraefikForRouting(ctx, opts)
 		d.waitForTraefikReady(ctx, opts, "/", opts.OnLog)
 		log.Println("HTTP port responding, no health path found — marking active")
-		onProgress("active", "Deployment active (HTTP port responding)", containerID[:12], containerName)
+		onProgress("active", "Deployment active (HTTP port responding)", shortID(containerID, 12), containerName)
 		return result, nil
 	}
 
@@ -932,13 +1039,15 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 				result.StartupLogs = logs
 				return result, fmt.Errorf("database health check failed: %w", err)
 			}
+			d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
 			log.Println("Docker HEALTHCHECK passed — marking active")
-			onProgress("active", "Deployment active (database health check passed)", containerID[:12], containerName)
+			onProgress("active", "Deployment active (database health check passed)", shortID(containerID, 12), containerName)
 			return result, nil
 		}
 		// No HEALTHCHECK — TCP connect = healthy (existing behavior)
+		d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
 		log.Println("TCP-only service — connection successful, marking active")
-		onProgress("active", "Deployment active (TCP port responding)", containerID[:12], containerName)
+		onProgress("active", "Deployment active (TCP port responding)", shortID(containerID, 12), containerName)
 		return result, nil
 	}
 
@@ -1011,14 +1120,16 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			proto := docker.ProbePort(ctx, ip, effectivePort)
 			if proto == "http" || (proto == "tcp" && injectedHealthcheck == nil) {
 				log.Printf("Port %d now responding (%s) on attempt %d", effectivePort, proto, attempt)
+				d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
 				if proto == "http" {
 					probePath := hc.Path
 					if probePath == "" {
 						probePath = "/"
 					}
+					d.prepareTraefikForRouting(ctx, opts)
 					d.waitForTraefikReady(ctx, opts, probePath, opts.OnLog)
 				}
-				onProgress("active", fmt.Sprintf("Deployment active (%s port responding, attempt %d)", proto, attempt), containerID[:12], containerName)
+				onProgress("active", fmt.Sprintf("Deployment active (%s port responding, attempt %d)", proto, attempt), shortID(containerID, 12), containerName)
 				return result, nil
 			}
 			if proto == "tcp" && injectedHealthcheck != nil {
@@ -1029,7 +1140,8 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 					result.StartupLogs = logs
 					return result, fmt.Errorf("database health check failed: %w", err)
 				}
-				onProgress("active", "Deployment active (database health check passed)", containerID[:12], containerName)
+				d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+				onProgress("active", "Deployment active (database health check passed)", shortID(containerID, 12), containerName)
 				return result, nil
 			}
 			log.Printf("Port %d still closed (attempt %d/%d)", effectivePort, attempt, retries)
@@ -1071,8 +1183,9 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	}
 
 	// Fallback: skip health checks
+	d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
 	log.Println("Health check skipped (no path configured, port status unknown)")
-	onProgress("active", "Deployment active (health check skipped)", containerID[:12], containerName)
+	onProgress("active", "Deployment active (health check skipped)", shortID(containerID, 12), containerName)
 	return result, nil
 }
 
@@ -1083,13 +1196,14 @@ type startedReplica struct {
 }
 
 // deployMultiReplica starts `replicas` containers for a stateless service,
-// verifies health on every new replica, waits for Traefik to settle, and then
-// sweeps stale containers whose IDs are not in the new replica set.
+// verifies health on every new replica, sweeps stale containers whose IDs are
+// not in the new replica set, and then waits for Traefik to settle.
 // If any replica fails to start or fails health checks, all newly started
 // replicas are stopped and removed while pre-existing containers remain untouched.
 func (d *Deployer) deployMultiReplica(
 	ctx context.Context,
 	opts DeployOpts,
+	ns string,
 	serviceID string,
 	result *DeployResult,
 	primaryNetwork string,
@@ -1118,7 +1232,7 @@ func (d *Deployer) deployMultiReplica(
 
 	shortDeploy := shortID(opts.DeploymentID, 8)
 	for i := 0; i < replicas; i++ {
-		replicaName := fmt.Sprintf("clank-%s-%s-r%d", opts.ServiceSlug, shortDeploy, i)
+		replicaName := fmt.Sprintf("%s-%s-r%d", ns, shortDeploy, i)
 		replicaLabels := make(map[string]string, len(labels)+1)
 		for k, v := range labels {
 			replicaLabels[k] = v
@@ -1171,13 +1285,7 @@ func (d *Deployer) deployMultiReplica(
 	}
 
 	// Connect Traefik to the project network so it can route to all replicas
-	if opts.ProjectNetwork != "" {
-		if traefikID := d.docker.FindTraefikContainer(ctx); traefikID != "" {
-			if err := d.docker.ConnectToNetworkIfNeeded(ctx, traefikID, opts.ProjectNetwork); err != nil {
-				log.Printf("Warning: failed to connect Traefik to network %s: %v", opts.ProjectNetwork, err)
-			}
-		}
-	}
+	d.ensureTraefikOnProjectNetwork(ctx, opts.ProjectNetwork)
 
 	// Crash detection wait
 	crashDelay := d.crashCheckDelay
@@ -1344,13 +1452,6 @@ func (d *Deployer) deployMultiReplica(
 		}
 	}
 
-	// Wait for Traefik to pick up all new replica containers
-	traefikProbePath := healthPath
-	if traefikProbePath == "" {
-		traefikProbePath = "/"
-	}
-	d.waitForTraefikReady(ctx, opts, traefikProbePath, opts.OnLog)
-
 	if useBlueGreen {
 		cutoverDelay := d.cutoverDelay
 		if cutoverDelay == 0 {
@@ -1366,6 +1467,7 @@ func (d *Deployer) deployMultiReplica(
 	}
 
 	// Sweep all stale containers for this service slug outside the new replica ID set
+	// BEFORE waiting for Traefik route readiness so old routers don't conflict.
 	keepIDs := make(map[string]struct{}, len(started))
 	for _, rep := range started {
 		keepIDs[rep.id] = struct{}{}
@@ -1373,6 +1475,14 @@ func (d *Deployer) deployMultiReplica(
 	if cleaned := d.sweepStaleContainersExcept(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, keepIDs); cleaned > 0 {
 		onProgress("deploying", "Traffic switched to new version", "", "")
 	}
+
+	// Reconcile Traefik ACME + network attachment and wait for route readiness.
+	traefikProbePath := healthPath
+	if traefikProbePath == "" {
+		traefikProbePath = "/"
+	}
+	d.prepareTraefikForRouting(ctx, opts)
+	d.waitForTraefikReady(ctx, opts, traefikProbePath, opts.OnLog)
 
 	onProgress("active", fmt.Sprintf("All %d replicas healthy", replicas), shortID(started[0].id, 12), started[0].name)
 	return result, nil
@@ -1735,6 +1845,13 @@ func checkHTTPHealth(url string, timeoutSec int) bool {
 }
 
 func generateTraefikLabels(deploymentID, serviceSlug string, domains []string, port int, endpoints []EndpointInfo, lanIPs []string, isHTTP bool, healthCheckPath ...string) map[string]string {
+	return generateTraefikLabelsWithNamespace("clank-"+serviceSlug, deploymentID, serviceSlug, domains, port, endpoints, lanIPs, isHTTP, healthCheckPath...)
+}
+
+func generateTraefikLabelsWithNamespace(ns, deploymentID, serviceSlug string, domains []string, port int, endpoints []EndpointInfo, lanIPs []string, isHTTP bool, healthCheckPath ...string) map[string]string {
+	if ns == "" {
+		ns = "clank-" + serviceSlug
+	}
 	labels := map[string]string{
 		"clank.managed":           "true",
 		"clank.ownership_version": "1",
@@ -1752,7 +1869,7 @@ func generateTraefikLabels(deploymentID, serviceSlug string, domains []string, p
 	labels["traefik.enable"] = "true"
 
 	// Shared service port
-	svcName := "clank-" + serviceSlug
+	svcName := ns
 	labels[fmt.Sprintf("traefik.http.services.%s.loadbalancer.server.port", svcName)] = fmt.Sprintf("%d", port)
 
 	// Traefik-level health check: prevents routing to unready containers
@@ -1769,7 +1886,7 @@ func generateTraefikLabels(deploymentID, serviceSlug string, domains []string, p
 	}
 
 	// Always generate sslip.io / localhost labels for basic accessibility
-	generateLegacyLabels(labels, serviceSlug, domains, lanIPs)
+	generateLegacyLabelsWithNamespace(labels, ns, serviceSlug, domains, lanIPs)
 
 	// Resolve empty Tailscale hostnames locally at deploy time.
 	for i := range endpoints {
@@ -1785,14 +1902,21 @@ func generateTraefikLabels(deploymentID, serviceSlug string, domains []string, p
 
 	// Also generate per-endpoint labels (HTTPS with custom domains)
 	if len(endpoints) > 0 {
-		generateEndpointLabels(labels, serviceSlug, port, endpoints)
+		generateEndpointLabelsWithNamespace(labels, ns, port, endpoints)
 	}
 
 	return labels
 }
 
 func generateLegacyLabels(labels map[string]string, serviceSlug string, domains []string, lanIPs []string) map[string]string {
-	routerName := "clank-" + serviceSlug
+	return generateLegacyLabelsWithNamespace(labels, "clank-"+serviceSlug, serviceSlug, domains, lanIPs)
+}
+
+func generateLegacyLabelsWithNamespace(labels map[string]string, ns, serviceSlug string, domains []string, lanIPs []string) map[string]string {
+	routerName := ns
+	if routerName == "" {
+		routerName = "clank-" + serviceSlug
+	}
 
 	var safeDomains []string
 	for _, d := range domains {
@@ -1841,7 +1965,11 @@ func generateLegacyLabels(labels map[string]string, serviceSlug string, domains 
 }
 
 func generateEndpointLabels(labels map[string]string, serviceSlug string, port int, endpoints []EndpointInfo) {
-	svcName := "clank-" + serviceSlug
+	generateEndpointLabelsWithNamespace(labels, "clank-"+serviceSlug, port, endpoints)
+}
+
+func generateEndpointLabelsWithNamespace(labels map[string]string, ns string, port int, endpoints []EndpointInfo) {
+	svcName := ns
 
 	for i, ep := range endpoints {
 		hostname := ep.Hostname
@@ -1853,7 +1981,7 @@ func generateEndpointLabels(labels map[string]string, serviceSlug string, port i
 			continue
 		}
 
-		routerBase := fmt.Sprintf("clank-%s-ep%d", serviceSlug, i)
+		routerBase := fmt.Sprintf("%s-ep%d", ns, i)
 
 		switch ep.Provider {
 		case "public_direct":

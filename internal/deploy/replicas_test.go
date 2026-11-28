@@ -66,6 +66,12 @@ func (f *fakeReplicaDocker) FindContainerByName(ctx context.Context, name string
 
 func (f *fakeReplicaDocker) FindTraefikContainer(ctx context.Context) string { return "" }
 
+func (f *fakeReplicaDocker) HasACME(ctx context.Context) bool { return true }
+
+func (f *fakeReplicaDocker) ReconfigureTraefikACME(ctx context.Context, publicIP string) error {
+	return nil
+}
+
 func (f *fakeReplicaDocker) ConnectToNetworkIfNeeded(ctx context.Context, containerID, networkName string) error {
 	return nil
 }
