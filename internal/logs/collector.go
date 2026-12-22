@@ -27,6 +27,12 @@ type tailerHandle struct {
 	cancel context.CancelFunc
 }
 
+// logPosition tracks how far a container's logs have been shipped.
+type logPosition struct {
+	next    time.Time // where the next tailer starts reading
+	drained bool      // container stopped and its remaining logs were read
+}
+
 func shortID(s string, n int) string {
 	if n <= 0 || len(s) <= n {
 		return s
@@ -48,6 +54,11 @@ type Collector struct {
 	tailers map[string]*tailerHandle // containerID -> handle
 	mu      sync.Mutex
 	dropped int64
+
+	// startedAt bounds how far back a first tail reads: logs of containers that
+	// were already running when the agent started were shipped by its previous run.
+	startedAt time.Time
+	positions map[string]*logPosition // containerID -> position
 }
 
 // NewCollector creates a log collector.
@@ -56,6 +67,9 @@ func NewCollector(dm *docker.Manager) *Collector {
 		docker:  dm,
 		outCh:   make(chan *clankv1.LogEntry, channelSize),
 		tailers: make(map[string]*tailerHandle),
+
+		startedAt: time.Now(),
+		positions: make(map[string]*logPosition),
 	}
 }
 
@@ -124,10 +138,11 @@ func (c *Collector) reconcile(ctx context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Build set of current running container IDs
+	// Build set of current container IDs. Stopped containers are included so
+	// that one which crashed between two reconciles still gets its logs shipped.
 	current := make(map[string]docker.ContainerInfo)
 	for _, ci := range containers {
-		if ci.State != "running" {
+		if ci.State == "created" || ci.State == "removing" {
 			continue
 		}
 		// Skip containers without deployment_id label
@@ -139,7 +154,16 @@ func (c *Collector) reconcile(ctx context.Context) {
 
 	// Start tailers for new containers
 	for id, ci := range current {
-		if _, exists := c.tailers[id]; !exists {
+		pos := c.positions[id]
+		if pos == nil {
+			pos = &logPosition{next: c.startedAt}
+			c.positions[id] = pos
+		}
+		if ci.State == "running" {
+			pos.drained = false
+		}
+		if _, exists := c.tailers[id]; !exists && !pos.drained {
+			pos.drained = ci.State != "running" // one pass reads all that is left
 			tailerCtx, cancel := context.WithCancel(ctx)
 			handle := &tailerHandle{cancel: cancel}
 			c.tailers[id] = handle
@@ -153,6 +177,30 @@ func (c *Collector) reconcile(ctx context.Context) {
 			handle.cancel()
 			delete(c.tailers, id)
 		}
+	}
+	for id := range c.positions {
+		if _, exists := current[id]; !exists {
+			delete(c.positions, id)
+		}
+	}
+}
+
+// position returns the time from which containerID's logs are still unshipped.
+func (c *Collector) position(containerID string) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pos := c.positions[containerID]; pos != nil {
+		return pos.next
+	}
+	return c.startedAt
+}
+
+// advance records that containerID's logs were read up to and including t.
+func (c *Collector) advance(containerID string, t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pos := c.positions[containerID]; pos != nil && !t.Before(pos.next) {
+		pos.next = t.Add(time.Nanosecond) // Docker's "since" is inclusive
 	}
 }
 
@@ -177,8 +225,13 @@ func (c *Collector) tailContainer(ctx context.Context, ci docker.ContainerInfo, 
 	deploymentID := ci.Labels["clank.deployment_id"]
 	log.Printf("[logs] Tailing container %s (deployment %s)", ci.Name, shortID(deploymentID, 8))
 
-	reader, err := c.docker.ContainerLogs(ctx, ci.ContainerID, true, "0")
+	reader, err := c.docker.ContainerLogs(ctx, ci.ContainerID, true, "all", c.position(ci.ContainerID))
 	if err != nil {
+		c.mu.Lock()
+		if pos := c.positions[ci.ContainerID]; pos != nil {
+			pos.drained = false // nothing was read, try again
+		}
+		c.mu.Unlock()
 		log.Printf("[logs] Error starting log tail for %s: %v", ci.Name, err)
 		return
 	}
@@ -219,6 +272,7 @@ func (c *Collector) consumeLogStream(ctx context.Context, ci docker.ContainerInf
 		}
 		if size > maxLogFrameSize {
 			log.Printf("[logs] Dropping oversized log frame (%d bytes > %d) for %s (possibly TTY stream)", size, maxLogFrameSize, ci.Name)
+			c.advance(ci.ContainerID, time.Now()) // don't trip over it again on reattach
 			return
 		}
 
@@ -241,12 +295,18 @@ func (c *Collector) consumeLogStream(ctx context.Context, ci docker.ContainerInf
 			if line == "" {
 				continue
 			}
+			writtenAt, ok := lineTimestamp(line)
+			if ok {
+				c.advance(ci.ContainerID, writtenAt)
+			} else {
+				writtenAt = time.Now()
+			}
 
 			entry := &clankv1.LogEntry{
 				DeploymentId: deploymentID,
 				ContainerId:  ci.ContainerID,
 				Line:         line,
-				TimestampNs:  time.Now().UnixNano(),
+				TimestampNs:  writtenAt.UnixNano(),
 				Stream:       streamType,
 			}
 
@@ -265,3 +325,9 @@ func (c *Collector) consumeLogStream(ctx context.Context, ci docker.ContainerInf
 	}
 }
 
+// lineTimestamp parses the timestamp Docker puts in front of each log line.
+func lineTimestamp(line string) (time.Time, bool) {
+	prefix, _, _ := strings.Cut(line, " ")
+	t, err := time.Parse(time.RFC3339Nano, prefix)
+	return t, err == nil
+}

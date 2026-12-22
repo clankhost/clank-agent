@@ -11,7 +11,7 @@ import (
 )
 
 func TestTraefikContainerConfig_IncludesACMEAndMount(t *testing.T) {
-	cfg, hostCfg, netCfg := traefikContainerConfig("")
+	cfg, hostCfg, netCfg := traefikContainerConfig(traefikPortBindings(nil))
 
 	if !slices.Contains(cfg.Cmd, traefikACMEChallenge) {
 		t.Fatalf("expected Cmd to contain %q, got %v", traefikACMEChallenge, cfg.Cmd)
@@ -93,7 +93,7 @@ func TestEnsureTraefik_FreshBootstrapCreatesWithACMEAndMount(t *testing.T) {
 		}
 	}))
 
-	if err := mgr.EnsureTraefik(context.Background(), ""); err != nil {
+	if err := mgr.EnsureTraefik(context.Background(), nil); err != nil {
 		t.Fatalf("EnsureTraefik failed: %v", err)
 	}
 
@@ -179,7 +179,7 @@ func TestEnsureTraefik_AutoReconcilesMissingACMEAndPreservesNetworks(t *testing.
 		}
 	}))
 
-	if err := mgr.EnsureTraefik(context.Background(), ""); err != nil {
+	if err := mgr.EnsureTraefik(context.Background(), nil); err != nil {
 		t.Fatalf("EnsureTraefik reconcile failed: %v", err)
 	}
 

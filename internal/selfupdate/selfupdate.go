@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,6 +29,27 @@ const (
 
 // execPathResolver can be overridden in tests to avoid mutating the test binary.
 var execPathResolver = resolveExecPath
+
+// binaryVersion returns the version an agent binary reports about itself. It can
+// be overridden in tests, which have no agent binary to run.
+var binaryVersion = func(ctx context.Context, path string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "version").Output()
+	if err != nil {
+		return "", err
+	}
+	return parseVersionOutput(string(out))
+}
+
+// parseVersionOutput extracts X from "clank-agent X (commit: ..., built: ...)".
+func parseVersionOutput(out string) (string, error) {
+	fields := strings.Fields(out)
+	if len(fields) < 2 || fields[0] != "clank-agent" {
+		return "", fmt.Errorf("unexpected version output %q", out)
+	}
+	return fields[1], nil
+}
 
 // validateDownloadURL enforces HTTPS for update downloads, allowing plaintext
 // HTTP only for loopback addresses (used by local tests).
@@ -250,7 +272,14 @@ func ApplyContext(ctx context.Context, downloadURL, expectedSHA256, signature, c
 	}
 
 	// 4. Extract binary from tar.gz
-	newBinaryPath := filepath.Join(tmpDir, "clank-agent")
+	// Extracted next to the current binary because it is run below, and the temp
+	// directory may be mounted noexec.
+	stageDir, err := os.MkdirTemp(filepath.Dir(execPath), ".clank-update-*")
+	if err != nil {
+		return &PhaseError{Phase: "extract", Err: fmt.Errorf("creating staging dir: %w", err)}
+	}
+	defer os.RemoveAll(stageDir)
+	newBinaryPath := filepath.Join(stageDir, "clank-agent")
 	if err := extractBinary(archivePath, newBinaryPath); err != nil {
 		return &PhaseError{Phase: "extract", Err: fmt.Errorf("extracting binary: %w", err)}
 	}
@@ -258,6 +287,18 @@ func ApplyContext(ctx context.Context, downloadURL, expectedSHA256, signature, c
 	// 5. Make executable
 	if err := os.Chmod(newBinaryPath, 0755); err != nil {
 		return &PhaseError{Phase: "extract", Err: fmt.Errorf("setting permissions: %w", err)}
+	}
+
+	// 5b. Check that the binary is the version it was announced as. The version
+	// label comes from the control plane and is not signed, so without this an
+	// old, correctly signed release could be passed off as an upgrade. A binary
+	// for another platform fails to run and is rejected here as well.
+	actualVersion, err := binaryVersion(ctx, newBinaryPath)
+	if err != nil {
+		return &PhaseError{Phase: "version", Err: fmt.Errorf("reading version of downloaded binary: %w", err)}
+	}
+	if strings.TrimPrefix(actualVersion, "v") != strings.TrimPrefix(newVersion, "v") {
+		return &PhaseError{Phase: "version", Err: fmt.Errorf("downloaded binary is version %s, expected %s", actualVersion, newVersion)}
 	}
 
 	// 6. Replace the binary using rename-based approach.

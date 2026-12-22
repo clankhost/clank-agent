@@ -127,18 +127,9 @@ func (c *Collector) collect(ctx context.Context) {
 			"server_id":     c.serverID,
 		}
 
-		statsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		stats, err := c.docker.ContainerStatsOneShot(statsCtx, ci.ContainerID)
-		cancel()
+		parsed, err := c.containerStats(ctx, ci.ContainerID)
 		if err != nil {
-			log.Printf("[metrics] Error getting stats for %s: %v", ci.Name, err)
-			continue
-		}
-
-		parsed, err := parseStats(stats.Body)
-		stats.Body.Close()
-		if err != nil {
-			log.Printf("[metrics] Error parsing stats for %s: %v", ci.Name, err)
+			log.Printf("[metrics] Error reading stats for %s: %v", ci.Name, err)
 			continue
 		}
 
@@ -179,6 +170,19 @@ func (c *Collector) collect(ctx context.Context) {
 	default:
 		log.Printf("[metrics] Dropped batch (%d metrics) due to backpressure", len(metrics))
 	}
+}
+
+// containerStats fetches and parses one stats snapshot. The timeout covers
+// reading the body too: cancelling the request context any earlier aborts it.
+func (c *Collector) containerStats(ctx context.Context, containerID string) (*dockerStats, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stats, err := c.docker.ContainerStatsOneShot(ctx, containerID)
+	if err != nil {
+		return nil, err
+	}
+	defer stats.Body.Close()
+	return parseStats(stats.Body)
 }
 
 func copyLabels(src map[string]string) map[string]string {

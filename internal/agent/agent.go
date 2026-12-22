@@ -31,6 +31,15 @@ const (
 	detachedDeployTimeout = 30 * time.Minute
 )
 
+const (
+	// detachedUpdateTimeout covers downloading an update with retries and then
+	// waiting updateDrainTimeout for running work.
+	detachedUpdateTimeout = time.Hour
+	// shutdownGrace is how long a stopping agent waits for cancelled work to
+	// clean up after itself. It must stay below the service's TimeoutStopSec (30s).
+	shutdownGrace = 25 * time.Second
+)
+
 const streamReconnectWait = 5 * time.Second
 
 // updateGraceWindow is how long a freshly updated binary has to establish a
@@ -109,7 +118,17 @@ func New(cfg *Config, agentVersion string, cfgDir string) (*Agent, error) {
 // It reconnects on errors with exponential backoff.
 // Returns when ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	// Cancelled deploys still have to remove their half-started containers.
+	defer func() {
+		a.handler.work.close()
+		cancel()
+		if !a.handler.work.wait(shutdownGrace, nil) {
+			log.Printf("Warning: work still running after %s, exiting anyway", shutdownGrace)
+		}
+	}()
 	a.rootCtx = ctx
+	a.handler.restart = cancel // the service manager starts the agent again
 	defer a.handler.CloseAllPTY()
 
 	// After a self-update, roll back unless a control-plane connection proves
@@ -121,7 +140,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	// Ensure Traefik is running on this host (bind to LAN IP to avoid Tailscale port conflicts)
 	netInfo := sysinfo.CollectNetworkInfo()
-	if err := a.dockerMgr.EnsureTraefik(ctx, netInfo.TraefikBindIP()); err != nil {
+	if err := a.dockerMgr.EnsureTraefik(ctx, netInfo.TraefikBindIPs()); err != nil {
 		log.Printf("Warning: could not ensure Traefik is running: %v", err)
 	}
 
@@ -329,35 +348,48 @@ func (a *Agent) connectAndStream(ctx context.Context, quiet bool) error {
 // gRPC stream disconnects/reconnects and are only cancelled on agent shutdown
 // or when detachedDeployTimeout elapses.
 func (a *Agent) detachedCommandContext() (context.Context, context.CancelFunc) {
-	base := a.rootCtx
-	if base == nil {
-		base = context.Background()
+	return context.WithTimeout(a.rootContext(), detachedDeployTimeout)
+}
+
+// rootContext returns the agent's lifecycle context.
+func (a *Agent) rootContext() context.Context {
+	if a.rootCtx == nil {
+		return context.Background()
 	}
-	return context.WithTimeout(base, detachedDeployTimeout)
+	return a.rootCtx
+}
+
+// detached adapts a command handler to run on detachedCommandContext.
+func detached[C any](a *Agent, handle func(context.Context, grpcclient.ConnectStream, C)) func(context.Context, grpcclient.ConnectStream, C) {
+	return func(_ context.Context, stream grpcclient.ConnectStream, cmd C) {
+		ctx, cancel := a.detachedCommandContext()
+		defer cancel()
+		handle(ctx, stream, cmd)
+	}
 }
 
 func (a *Agent) commandHandlers() grpcclient.CommandHandlers {
 	return grpcclient.CommandHandlers{
 		OnDeploy: func(_ context.Context, stream grpcclient.ConnectStream, cmd *clankv1.DeployCommand) {
-			deployCtx, cancel := a.detachedCommandContext()
-			defer cancel()
-			a.handler.HandleDeploy(deployCtx, stream, cmd)
+			// HandleDeploy applies detachedDeployTimeout itself, once the
+			// deploy no longer waits for a build slot.
+			a.handler.HandleDeploy(a.rootContext(), stream, cmd)
 		},
-		OnContainerCommand: a.handler.HandleContainerCommand,
-		OnTunnelConfig:     a.handler.HandleTunnelConfig,
-		OnUpdate:           a.handler.HandleUpdate,
-		OnEndpoint:         a.handler.HandleEndpoint,
-		OnBackup: func(_ context.Context, stream grpcclient.ConnectStream, cmd *clankv1.BackupCommand) {
-			backupCtx, cancel := a.detachedCommandContext()
+		OnContainerCommand: detached(a, a.handler.HandleContainerCommand),
+		OnTunnelConfig: func(_ context.Context, cfg *clankv1.TunnelConfig) {
+			ctx, cancel := a.detachedCommandContext()
 			defer cancel()
-			a.handler.HandleBackup(backupCtx, stream, cmd)
+			a.handler.HandleTunnelConfig(ctx, cfg)
 		},
-		OnPushImage: func(_ context.Context, stream grpcclient.ConnectStream, cmd *clankv1.PushImageCommand) {
-			pushCtx, cancel := a.detachedCommandContext()
+		OnUpdate: func(_ context.Context, stream grpcclient.ConnectStream, cmd *clankv1.UpdateCommand) {
+			ctx, cancel := context.WithTimeout(a.rootContext(), detachedUpdateTimeout)
 			defer cancel()
-			a.handler.HandlePushImage(pushCtx, stream, cmd)
+			a.handler.HandleUpdate(ctx, stream, cmd)
 		},
-		OnMaintenance:        a.handler.HandleMaintenance,
+		OnEndpoint:           detached(a, a.handler.HandleEndpoint),
+		OnBackup:             detached(a, a.handler.HandleBackup),
+		OnPushImage:          detached(a, a.handler.HandlePushImage),
+		OnMaintenance:        detached(a, a.handler.HandleMaintenance),
 		OnCredentialRotation: a.handleCredentialRotation,
 		OnPtyCommand: func(ctx context.Context, _ grpcclient.ConnectStream, cmd *clankv1.PtyCommand) {
 			a.handler.HandlePtyCommand(ctx, cmd)

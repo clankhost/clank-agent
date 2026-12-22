@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 )
@@ -14,45 +15,48 @@ import (
 // NetworkInfo holds discovered network addresses.
 type NetworkInfo struct {
 	LANIPs                []string
+	PublicInterfaceIPs    []string // public IPv4 addresses held by a local interface
 	PublicIP              string
 	TailscaleIP           string
 	TailscaleHostname     string
 	TailscaleCLIAvailable bool
 }
 
-// TraefikBindIP returns the IP address Traefik should bind ports 80/443 to.
+// TraefikBindIPs returns the IP addresses Traefik should bind ports 80/443 to.
 // When Tailscale is present, binding to 0.0.0.0 can fail because tailscaled
-// already holds port 443 on its IP. In that case we bind to the primary
-// LAN IP (the server's main interface), avoiding the conflict.
-// Returns "" when 0.0.0.0 is safe (no Tailscale detected).
-func (n NetworkInfo) TraefikBindIP() string {
+// already holds port 443 on its IP. In that case we bind to the public
+// addresses on the server's own interfaces plus its primary LAN IP.
+// Other private addresses are left out: Docker refuses to start a container if
+// any of its bind addresses is missing, and virtual interfaces come and go.
+// Returns nil when 0.0.0.0 is safe (no Tailscale detected) or nothing is known.
+func (n NetworkInfo) TraefikBindIPs() []string {
 	if n.TailscaleIP == "" {
-		return "" // no Tailscale, 0.0.0.0 is safe
+		return nil
 	}
+	ips := slices.Clone(n.PublicInterfaceIPs)
 	if len(n.LANIPs) > 0 {
-		return n.LANIPs[0] // primary LAN IP, avoids Tailscale conflict
+		ips = append(ips, n.LANIPs[0])
 	}
-	return "" // fallback to 0.0.0.0
+	return ips
 }
 
 // CollectNetworkInfo enumerates LAN IPs, detects public IP, and detects Tailscale.
 func CollectNetworkInfo() NetworkInfo {
 	info := NetworkInfo{}
-	info.LANIPs = collectLANIPs()
+	info.LANIPs, info.PublicInterfaceIPs = collectInterfaceIPs()
 	info.PublicIP = detectPublicIP()
 	info.TailscaleIP, info.TailscaleHostname, info.TailscaleCLIAvailable = detectTailscale()
 	return info
 }
 
-// collectLANIPs returns private IPv4 addresses, excluding loopback
-// and Docker/veth interfaces.
-func collectLANIPs() []string {
+// collectInterfaceIPs returns the private and public IPv4 addresses of this
+// host, excluding loopback and Docker/veth interfaces.
+func collectInterfaceIPs() (lan, public []string) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 
-	var ips []string
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagLoopback != 0 {
 			continue
@@ -78,11 +82,21 @@ func collectLANIPs() []string {
 				continue // skip IPv6
 			}
 			if isPrivateIP(ip) {
-				ips = append(ips, ip.String())
+				lan = append(lan, ip.String())
+			} else if isPublicIP(ip) {
+				public = append(public, ip.String())
 			}
 		}
 	}
-	return ips
+	return lan, public
+}
+
+// cgnatRange is carrier-grade NAT space, which Tailscale assigns addresses from.
+var cgnatRange = net.IPNet{IP: net.IP{100, 64, 0, 0}, Mask: net.CIDRMask(10, 32)}
+
+// isPublicIP reports whether an IPv4 address is reachable from the internet.
+func isPublicIP(ip net.IP) bool {
+	return ip.IsGlobalUnicast() && !isPrivateIP(ip) && !cgnatRange.Contains(ip)
 }
 
 // isDockerInterface returns true for Docker bridge and veth interfaces.

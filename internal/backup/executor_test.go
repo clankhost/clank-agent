@@ -46,6 +46,8 @@ type fakeDockerManager struct {
 	runOpts        []docker.RunOpts
 	logStdout      string
 	logStderr      string
+	volumeUsers    []string // running containers that mount the service's volumes
+	serviceCalls   []string // stops and starts of those containers
 
 	removed        map[string]bool
 	waitFn         func(containerID string, opts docker.RunOpts) (int64, error)
@@ -132,6 +134,27 @@ func (f *fakeDockerManager) StopAndRemove(ctx context.Context, containerID strin
 	}
 	f.removed[containerID] = true
 	return nil
+}
+
+func (f *fakeDockerManager) StopContainer(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serviceCalls = append(f.serviceCalls, "stop "+id)
+	return nil
+}
+
+func (f *fakeDockerManager) StartContainer(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serviceCalls = append(f.serviceCalls, "start "+id)
+	return nil
+}
+
+func (f *fakeDockerManager) RunningContainersUsingVolume(context.Context, string) ([]string, error) {
+	return f.volumeUsers, nil
 }
 
 func (f *fakeDockerManager) WaitContainer(_ context.Context, containerID string) (int64, error) {
@@ -347,7 +370,7 @@ func TestVolumeBackupProceedsAfterHelperImagePull(t *testing.T) {
 	if !result.GetSuccess() {
 		t.Fatalf("Execute() failed: %s", result.GetErrorMessage())
 	}
-	if got := strings.Join(result.GetFiles(), ","); got != "volume_0.tar.gz,metadata.json" {
+	if got := strings.Join(result.GetFiles(), ","); got != "clank-e946acc3-optionidea-daily-span-data.tar.gz,metadata.json" {
 		t.Fatalf("files=%q", got)
 	}
 

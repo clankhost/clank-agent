@@ -415,8 +415,10 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 	}
 
 	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		// Clean up the created container
-		_ = m.cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+		// Clean up the created container, even if ctx is what just expired
+		cleanupCtx, cancel := swapContext(ctx)
+		defer cancel()
+		_ = m.cli.ContainerRemove(cleanupCtx, resp.ID, container.RemoveOptions{Force: true})
 		return "", fmt.Errorf("starting container %s: %w", opts.Name, err)
 	}
 
@@ -506,14 +508,48 @@ func (m *Manager) FindAllContainersByLabel(ctx context.Context, key, value strin
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
+		var volumes []VolumeMount
+		for _, mp := range c.Mounts {
+			if mp.Type == mount.TypeVolume {
+				volumes = append(volumes, VolumeMount{Name: mp.Name, MountPath: mp.Destination, ReadOnly: !mp.RW})
+			}
+		}
 		result = append(result, ContainerRef{
-			ID:     c.ID,
-			Name:   name,
-			State:  c.State,
-			Labels: c.Labels,
+			ID:      c.ID,
+			Name:    name,
+			State:   c.State,
+			Labels:  c.Labels,
+			Volumes: volumes,
 		})
 	}
 	return result, nil
+}
+
+// RunningContainersUsingVolume returns the IDs of running containers that mount
+// the named volume.
+func (m *Manager) RunningContainersUsingVolume(ctx context.Context, name string) ([]string, error) {
+	containers, err := m.cli.ContainerList(ctx, container.ListOptions{
+		Filters: filters.NewArgs(filters.Arg("volume", name)),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing containers using volume %s: %w", name, err)
+	}
+	ids := make([]string, 0, len(containers))
+	for _, c := range containers {
+		ids = append(ids, c.ID)
+	}
+	return ids, nil
+}
+
+// VolumeExists reports whether a named Docker volume exists.
+func (m *Manager) VolumeExists(ctx context.Context, name string) (bool, error) {
+	if _, err := m.cli.VolumeInspect(ctx, name); err != nil {
+		if errdefs.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspecting volume %s: %w", name, err)
+	}
+	return true, nil
 }
 
 // FindContainerByName finds a container by exact name (including stopped).
@@ -721,14 +757,19 @@ func (m *Manager) GetContainerIP(ctx context.Context, containerID, networkName s
 // ContainerLogs returns a multiplexed ReadCloser for streaming container logs.
 // If follow is true, the stream blocks for new output. The tail parameter
 // controls how many existing lines to return ("0" for none, "all" for all).
-func (m *Manager) ContainerLogs(ctx context.Context, containerID string, follow bool, tail string) (io.ReadCloser, error) {
-	return m.cli.ContainerLogs(ctx, containerID, container.LogsOptions{
+// Lines written before since are skipped unless it is zero.
+func (m *Manager) ContainerLogs(ctx context.Context, containerID string, follow bool, tail string, since time.Time) (io.ReadCloser, error) {
+	opts := container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     follow,
 		Tail:       tail,
 		Timestamps: true,
-	})
+	}
+	if !since.IsZero() {
+		opts.Since = fmt.Sprintf("%d.%09d", since.Unix(), since.Nanosecond())
+	}
+	return m.cli.ContainerLogs(ctx, containerID, opts)
 }
 
 // ContainerOutput returns everything a container has written so far as a

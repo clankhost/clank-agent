@@ -2,9 +2,12 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 
 	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
@@ -180,8 +183,79 @@ func (e *Executor) restoreDatabase(ctx context.Context, cmd *clankv1.BackupComma
 	return nil
 }
 
-// restoreVolumes extracts each backed-up volume archive into its corresponding Docker volume.
-func (e *Executor) restoreVolumes(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string) error {
+// restoreVolumeScript replaces the contents of /target with a volume archive.
+// $1 is the archive named after the volume, $2 the backup directory, $3 the
+// volume's position, and the rest the archives of all volumes being restored.
+//
+// Older backups named their archives by position only. They are accepted if none
+// of the named archives exist and the number of volumes still matches.
+//
+// The archive is unpacked into a staging directory first, so a corrupt archive
+// or a full disk leaves the current contents untouched. The staging directory is
+// on the same volume, which makes the final moves plain renames.
+const restoreVolumeScript = `set -e
+archive="$1"; dir="$2"; index="$3"; shift 3
+found=0
+for a in "$@"; do if [ -f "$a" ]; then found=$((found + 1)); fi; done
+if [ "$found" -eq 0 ]; then
+  legacy=0
+  while [ -f "$dir/volume_$legacy.tar.gz" ]; do legacy=$((legacy + 1)); done
+  if [ "$legacy" -ne "$#" ]; then
+    echo "backup holds $legacy volume(s) but the service has $#" >&2; exit 1
+  fi
+  archive="$dir/volume_$index.tar.gz"
+elif [ "$found" -ne "$#" ]; then
+  echo "backup has archives for only $found of $# volumes" >&2; exit 1
+fi
+stage=/target/.clank-restore
+rm -rf -- "$stage"
+mkdir -- "$stage"
+tar -xzf "$archive" -C "$stage" || { rm -rf -- "$stage"; exit 1; }
+rm -rf -- "$stage/.clank-restore"
+find /target -mindepth 1 -maxdepth 1 ! -name .clank-restore -exec rm -rf -- {} +
+find "$stage" -mindepth 1 -maxdepth 1 -exec mv -- {} /target/ \;
+chown "$(stat -c %u:%g "$stage")" /target
+chmod "$(stat -c %a "$stage")" /target
+rmdir -- "$stage"`
+
+// pauseVolumeUsers stops the running containers that mount any of the volumes,
+// so they neither see nor modify half-restored data. The returned function
+// starts them again and works even if ctx has expired by then.
+func (e *Executor) pauseVolumeUsers(ctx context.Context, volumes []*clankv1.VolumeMount) (func() error, error) {
+	var stopped []string
+	resume := func() error {
+		startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), helperCleanupTimeout)
+		defer cancel()
+		var errs []error
+		for _, id := range stopped {
+			if err := e.docker.StartContainer(startCtx, id); err != nil {
+				errs = append(errs, fmt.Errorf("restarting container %s: %w", shortID(id, 12), err))
+			}
+		}
+		return errors.Join(errs...)
+	}
+	for _, vm := range volumes {
+		ids, err := e.docker.RunningContainersUsingVolume(ctx, vm.GetName())
+		if err != nil {
+			return nil, errors.Join(err, resume())
+		}
+		for _, id := range ids {
+			if slices.Contains(stopped, id) {
+				continue
+			}
+			// Recorded first: a stop that fails may still take effect.
+			stopped = append(stopped, id)
+			if err := e.docker.StopContainer(ctx, id); err != nil {
+				return nil, errors.Join(fmt.Errorf("stopping container %s: %w", shortID(id, 12), err), resume())
+			}
+		}
+	}
+	return resume, nil
+}
+
+// restoreVolumes replaces the contents of each volume with its backed-up archive.
+// Containers using the volumes are stopped for the duration.
+func (e *Executor) restoreVolumes(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string) (err error) {
 	volumeMounts := cmd.GetVolumeMounts()
 	if len(volumeMounts) == 0 {
 		return nil
@@ -190,25 +264,30 @@ func (e *Executor) restoreVolumes(ctx context.Context, cmd *clankv1.BackupComman
 	backupRoot := path.Join("/backups", backupDir)
 	log.Printf("Running volume restore for %s (%d volumes)", cmd.GetServiceSlug(), len(volumeMounts))
 
-	for i, vm := range volumeMounts {
-		volName := vm.GetName()
-		if err := validateBackupSegment("volume_name", volName); err != nil {
+	archives := make([]string, 0, len(volumeMounts))
+	for _, vm := range volumeMounts {
+		if err := validateBackupSegment("volume_name", vm.GetName()); err != nil {
 			return err
 		}
+		archives = append(archives, path.Join(backupRoot, volumeArchiveName(vm.GetName())))
+	}
 
-		archivePath := path.Join(backupRoot, volName+".tar.gz")
-		fallbackPath := path.Join(backupRoot, fmt.Sprintf("volume_%d.tar.gz", i))
+	resume, err := e.pauseVolumeUsers(ctx, volumeMounts)
+	if err != nil {
+		return fmt.Errorf("stopping the service for the restore: %w", err)
+	}
+	defer func() { err = errors.Join(err, resume()) }()
+
+	for i, vm := range volumeMounts {
+		volName := vm.GetName()
 		helperName := fmt.Sprintf("clank-restore-vol-%s-%d", shortID(cmd.GetBackupId(), 8), i)
 
 		helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
 			Name:       helperName,
 			Entrypoint: []string{"sh", "-c"},
-			Command: []string{
-				`if [ -f "$1" ]; then tar -xzf "$1" -C /target; elif [ -f "$2" ]; then tar -xzf "$2" -C /target; else echo "volume archive not found: $1" >&2; exit 1; fi`,
-				"--",
-				archivePath,
-				fallbackPath,
-			},
+			Command: append([]string{
+				restoreVolumeScript, "--", archives[i], backupRoot, strconv.Itoa(i),
+			}, archives...),
 			Volumes: []docker.VolumeMount{
 				{Name: volName, MountPath: "/target", ReadOnly: false},
 				{Name: backupVolumeName, MountPath: "/backups", ReadOnly: true},

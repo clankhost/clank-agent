@@ -3,9 +3,9 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +72,13 @@ type CommandHandler struct {
 	// cannot race and corrupt binary replacement.
 	updateMu       sync.Mutex
 	updateInFlight bool
+
+	// work tracks commands a self-update must not interrupt.
+	work workTracker
+
+	// restart makes the agent shut down cleanly so that the service manager
+	// starts it again. Set by Agent.Run.
+	restart func()
 
 	// ptyMgr manages interactive container PTY sessions.
 	ptyMgr *pty.Manager
@@ -178,8 +185,43 @@ func (h *CommandHandler) queuePendingResult(msg *clankv1.AgentMessage) {
 	// Cap at 64 to prevent unbounded growth if agent stays disconnected
 	if len(h.pendingResults) < 64 {
 		h.pendingResults = append(h.pendingResults, msg)
-		log.Printf("Queued pending deploy result (%d in queue)", len(h.pendingResults))
+		log.Printf("Queued pending result (%d in queue)", len(h.pendingResults))
 	}
+}
+
+// sendResult sends a command's final result, queueing it for the next
+// connection if there is no live stream.
+func (h *CommandHandler) sendResult(stream grpcclient.ConnectStream, msg *clankv1.AgentMessage) {
+	if err := stream.Send(msg); err != nil {
+		log.Printf("Failed to send command result: %v (queuing)", err)
+		h.queuePendingResult(msg)
+	}
+}
+
+// sendCommandResult reports the outcome of a container or maintenance command.
+func (h *CommandHandler) sendCommandResult(stream grpcclient.ConnectStream, commandID string, success bool, output string) {
+	h.sendResult(stream, &clankv1.AgentMessage{
+		Payload: &clankv1.AgentMessage_CommandResult{
+			CommandResult: &clankv1.CommandResult{
+				CommandId: commandID,
+				Success:   success,
+				Output:    sanitizeUTF8(output),
+			},
+		},
+	})
+}
+
+// sendDeployFailed reports a deploy that ended before it really started.
+func (h *CommandHandler) sendDeployFailed(stream grpcclient.ConnectStream, deployID, message string) {
+	h.sendResult(stream, &clankv1.AgentMessage{
+		Payload: &clankv1.AgentMessage_DeployProgress{
+			DeployProgress: &clankv1.DeployProgress{
+				DeploymentId: deployID,
+				Status:       "failed",
+				Message:      sanitizeUTF8(message),
+			},
+		},
+	})
 }
 
 // PendingResultCount returns the number of buffered deploy/build results
@@ -262,6 +304,8 @@ func (h *CommandHandler) clearDeploymentSeen(deployID string) {
 	}
 }
 
+// evaluateDeployDiskGuard measures the Docker disk and decides whether a deploy
+// would fill it. An error means the free space is unknown.
 func (h *CommandHandler) evaluateDeployDiskGuard(ctx context.Context, cmd *clankv1.DeployCommand) (map[string]any, error) {
 	usage, err := h.docker.GetDockerRootUsage(ctx)
 	if err != nil {
@@ -271,7 +315,9 @@ func (h *CommandHandler) evaluateDeployDiskGuard(ctx context.Context, cmd *clank
 			cmd.GetDeploymentId(),
 			err,
 		)
-		return nil, fmt.Errorf("server storage telemetry unavailable")
+		// Unknown is not low: Docker Desktop keeps its data inside a VM, where
+		// the host cannot measure it.
+		return nil, fmt.Errorf("server storage telemetry unavailable: %w", err)
 	}
 
 	estimatedBytes, err := h.docker.EstimateImageSize(ctx, cmd.GetImageTag(), cmd.GetServiceSlug())
@@ -383,28 +429,50 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 	slug := cmd.GetServiceSlug()
 	log.Printf("Handling deploy command for deployment %s (service: %s)", deployID, slug)
 
+	workDone, ok := h.work.begin()
+	if !ok {
+		h.sendDeployFailed(stream, deployID, fmt.Sprintf("Deploy failed: %v", errRestarting))
+		return
+	}
+	defer workDone()
+
+	// notStarted ends a deploy whose ctx ended while it was still waiting. A
+	// cancelled one stays silent (its service was removed, or the agent is
+	// stopping), but running out of time is a result the user must see.
+	notStarted := func(err error) {
+		if errors.Is(err, context.DeadlineExceeded) && !h.isDeploymentSeen(deployID) {
+			h.sendDeployFailed(stream, deployID, "Deploy failed: timed out waiting for other deploys on this server to finish")
+		}
+	}
+
 	// Register before waiting for a build slot, so a REMOVE also cancels a
 	// queued deploy instead of letting it resurrect the service afterwards.
 	ctx, finish, err := h.serviceOps.beginDeploy(ctx, slug)
 	if err != nil {
+		notStarted(err)
 		return
 	}
 	defer finish()
 
 	// Acquire build slot (blocks if at capacity).
-	// Dedup check is AFTER semaphore acquisition — if ctx is cancelled
-	// while waiting (e.g. CF Tunnel stream cycle), the goroutine exits
-	// without marking the deployment as "seen", allowing re-dispatch
-	// on reconnect.
+	// Dedup check is AFTER semaphore acquisition — if ctx ends while waiting,
+	// the goroutine exits without marking the deployment as "seen", allowing
+	// it to be dispatched again.
 	select {
 	case h.buildSem <- struct{}{}:
 		defer func() { <-h.buildSem }()
 	case <-ctx.Done():
+		notStarted(ctx.Err())
 		return
 	}
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
+		notStarted(err)
 		return
 	}
+
+	// The time limit starts now, so waiting for a slot does not use it up.
+	ctx, cancel := context.WithTimeout(ctx, detachedDeployTimeout)
+	defer cancel()
 
 	// Dedup: skip if we're already processing or recently processed this deployment.
 	if h.isDeploymentSeen(deployID) {
@@ -507,10 +575,14 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 	imageTag := cmd.GetImageTag()
 	var gitSHA string
 
+	var activeDetails string // attached to the final "active" result
 	diskGuard, err := h.evaluateDeployDiskGuard(ctx, cmd)
 	if err != nil {
-		sendTerminalProgress("failed", fmt.Sprintf("Deploy failed: %v", err), "", "", imageTag, gitSHA, nil, "")
-		return
+		buildLog(fmt.Sprintf("WARNING: skipping the Docker disk check: %v", err))
+		details, _ := json.Marshal(map[string]any{
+			"check": "docker_disk_guard", "telemetry_source": "unavailable", "error": err.Error(),
+		})
+		activeDetails = string(details)
 	}
 	if blocked, _ := diskGuard["blocked"].(bool); blocked {
 		detailsJSON, _ := json.Marshal(diskGuard)
@@ -673,7 +745,7 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 		// The deployer already sent "active" via onProgress, but without extras.
 		// The API ignores duplicate "active" transitions but stores attached data.
 		if deployResult != nil && (deployResult.Inspection != nil || len(deployResult.Ports) > 0 || deployResult.EffectivePort != int(cmd.GetPort()) || deployResult.ImageDigest != "") {
-			sendTerminalProgress("active", "Deployment active (introspection attached)", "", "", imageTag, gitSHA, deployResult, "")
+			sendTerminalProgress("active", "Deployment active (introspection attached)", "", "", imageTag, gitSHA, deployResult, activeDetails)
 		}
 	}
 }
@@ -736,12 +808,12 @@ func (h *CommandHandler) HandleContainerCommand(ctx context.Context, stream grpc
 		return
 	}
 
-	// Find container by name
-	containerID, _, err := h.docker.FindContainerByLabel(ctx, "clank.managed", "true")
-	if err != nil || containerID == "" {
-		// Try by container name directly
-		// For simplicity, we use the container name from the command
+	workDone, ok := h.work.begin()
+	if !ok {
+		h.sendCommandResult(stream, commandID, false, errRestarting.Error())
+		return
 	}
+	defer workDone()
 
 	var execErr error
 	switch action {
@@ -767,37 +839,14 @@ func (h *CommandHandler) HandleContainerCommand(ctx context.Context, stream grpc
 		log.Printf("Container command %s completed successfully", commandID)
 	}
 
-	// Send result back
-	msg := &clankv1.AgentMessage{
-		Payload: &clankv1.AgentMessage_CommandResult{
-			CommandResult: &clankv1.CommandResult{
-				CommandId: commandID,
-				Success:   success,
-				Output:    sanitizeUTF8(output),
-			},
-		},
-	}
-	if err := stream.Send(msg); err != nil {
-		log.Printf("Failed to send command result: %v", err)
-	}
+	h.sendCommandResult(stream, commandID, success, output)
 }
 
 func (h *CommandHandler) handleContainerExec(ctx context.Context, stream grpcclient.ConnectStream, cmd *clankv1.ContainerCommand) {
 	commandID := cmd.GetCommandId()
 
 	sendResult := func(success bool, output string) {
-		msg := &clankv1.AgentMessage{
-			Payload: &clankv1.AgentMessage_CommandResult{
-				CommandResult: &clankv1.CommandResult{
-					CommandId: commandID,
-					Success:   success,
-					Output:    sanitizeUTF8(output),
-				},
-			},
-		}
-		if err := stream.Send(msg); err != nil {
-			log.Printf("Failed to send command result: %v", err)
-		}
+		h.sendCommandResult(stream, commandID, success, output)
 	}
 
 	argv := cmd.GetVolumeNames()
@@ -814,17 +863,22 @@ func (h *CommandHandler) handleContainerExec(ctx context.Context, stream grpccli
 			sendResult(false, "exec command requires container_name or service_slug")
 			return
 		}
-		id, _, err := h.docker.FindContainerByLabel(ctx, "clank.service_slug", slug)
+		containers, _, err := h.findServiceContainers(ctx, cmd)
 		if err != nil {
 			log.Printf("Container exec command %s failed finding container for %s: %v", commandID, slug, err)
 			sendResult(false, fmt.Sprintf("finding container for service %s: %v", slug, err))
 			return
 		}
-		if id == "" {
+		for _, c := range containers {
+			if c.State == "running" {
+				target = c.ContainerID
+				break
+			}
+		}
+		if target == "" {
 			sendResult(false, fmt.Sprintf("no running container found for service %s", slug))
 			return
 		}
-		target = id
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, containerExecTimeout)
@@ -875,6 +929,11 @@ func (h *CommandHandler) removeService(ctx context.Context, cmd *clankv1.Contain
 	defer cancel()
 
 	if slug := cmd.GetServiceSlug(); slug != "" {
+		// Checked again below. Doing it here first avoids cancelling another
+		// project's deploy for a removal that is then refused.
+		if _, _, err := h.findServiceContainers(ctx, cmd); err != nil {
+			return err
+		}
 		finish, err := h.serviceOps.beginRemoval(ctx, slug, deployCancelTimeout)
 		if err != nil {
 			return fmt.Errorf("waiting to remove %s: %w", slug, err)
@@ -884,7 +943,53 @@ func (h *CommandHandler) removeService(ctx context.Context, cmd *clankv1.Contain
 	return h.removeServiceContainers(ctx, cmd)
 }
 
-// removeServiceContainers stops and removes all containers for a service slug,
+// findServiceContainers returns the containers of the service a command names
+// by slug, and whether other services on this host use the same slug. Slugs are
+// unique only within a project, so if several services match, the command must
+// identify its own by deployment ID or container name. Guessing could hit
+// another project's service.
+func (h *CommandHandler) findServiceContainers(ctx context.Context, cmd *clankv1.ContainerCommand) (own []docker.ContainerInfo, shared bool, err error) {
+	slug := cmd.GetServiceSlug()
+	all, err := h.docker.ListContainersByLabel(ctx, "clank.service_slug", slug)
+	if err != nil {
+		return nil, false, fmt.Errorf("listing containers for slug %s: %w", slug, err)
+	}
+	if len(all) == 0 {
+		return nil, false, nil
+	}
+
+	// The container named by the command, or else the best-labelled one.
+	ref, identified := all[0], false
+	for _, c := range all {
+		if (cmd.GetDeploymentId() != "" && c.Labels["clank.deployment_id"] == cmd.GetDeploymentId()) ||
+			(cmd.GetContainerName() != "" && c.Name == cmd.GetContainerName()) {
+			ref, identified = c, true
+			break
+		}
+		if ref.Labels["clank.service_id"] == "" &&
+			(c.Labels["clank.service_id"] != "" || ref.Labels["clank.project_network"] == "") {
+			ref = c
+		}
+	}
+	refID, refNetwork := ref.Labels["clank.service_id"], ref.Labels["clank.project_network"]
+	for _, c := range all {
+		belongs := deploy.BelongsToService(c.Labels, refID, refNetwork)
+		if refID == "" && refNetwork == "" {
+			// An unlabelled container says nothing about labelled ones.
+			belongs = c.Labels["clank.service_id"] == "" && c.Labels["clank.project_network"] == ""
+		}
+		if belongs {
+			own = append(own, c)
+		}
+	}
+	shared = len(own) < len(all)
+	if shared && !identified {
+		return nil, true, fmt.Errorf("several services on this server are named %q and the command does not say which one it means", slug)
+	}
+	return own, shared, nil
+}
+
+// removeServiceContainers stops and removes all containers of a service,
 // then cleans up build images.
 func (h *CommandHandler) removeServiceContainers(ctx context.Context, cmd *clankv1.ContainerCommand) error {
 	slug := cmd.GetServiceSlug()
@@ -897,9 +1002,9 @@ func (h *CommandHandler) removeServiceContainers(ctx context.Context, cmd *clank
 		return h.docker.StopAndRemove(ctx, name)
 	}
 
-	containers, err := h.docker.ListContainersByLabel(ctx, "clank.service_slug", slug)
+	containers, shared, err := h.findServiceContainers(ctx, cmd)
 	if err != nil {
-		return fmt.Errorf("listing containers for slug %s: %w", slug, err)
+		return err
 	}
 
 	var lastErr error
@@ -919,8 +1024,11 @@ func (h *CommandHandler) removeServiceContainers(ctx context.Context, cmd *clank
 		}
 	}
 
-	// Remove build images (best-effort)
-	h.docker.RemoveImages(ctx, fmt.Sprintf("clank-%s:", slug))
+	// Remove build images (best-effort). Their names contain only the slug, so
+	// keep them while another service may need them.
+	if !shared {
+		h.docker.RemoveImages(ctx, fmt.Sprintf("clank-%s:", slug))
+	}
 
 	// Remove Docker volumes if explicitly requested
 	for _, volName := range cmd.GetVolumeNames() {
@@ -964,9 +1072,13 @@ func (h *CommandHandler) removeServiceContainers(ctx context.Context, cmd *clank
 	return nil
 }
 
-// HandleUpdate downloads a new agent binary, replaces the current one,
-// sends an ACK to the control plane, and exits so systemd can restart
-// with the new version. On transient download failures, retries up to 3 times.
+// updateDrainTimeout bounds how long an installed update waits for running work.
+// Variable so tests need not wait.
+var updateDrainTimeout = detachedDeployTimeout
+
+// HandleUpdate downloads a new agent binary, replaces the current one, waits
+// for running work to finish, sends an ACK to the control plane, and shuts the
+// agent down so systemd can restart it with the new version. On transient download failures, retries up to 3 times.
 func (h *CommandHandler) HandleUpdate(ctx context.Context, stream grpcclient.ConnectStream, cmd *clankv1.UpdateCommand) {
 	newVersion := cmd.GetVersion()
 	log.Printf("Self-update: %s → %s", h.currentVersion, newVersion)
@@ -1008,13 +1120,14 @@ func (h *CommandHandler) HandleUpdate(ctx context.Context, stream grpcclient.Con
 	backoffs := []time.Duration{10 * time.Second, 30 * time.Second, 60 * time.Second}
 	var lastErr error
 
+retry:
 	for attempt := 0; attempt <= len(backoffs); attempt++ {
 		if attempt > 0 {
 			wait := backoffs[attempt-1]
 			log.Printf("[update] Retry %d/%d in %s...", attempt, len(backoffs), wait)
 			select {
 			case <-ctx.Done():
-				return
+				break retry // report the last download error
 			case <-time.After(wait):
 			}
 		}
@@ -1047,6 +1160,17 @@ func (h *CommandHandler) HandleUpdate(ctx context.Context, stream grpcclient.Con
 		h.sendUpdateResult(stream, newVersion, false, lastErr)
 		return
 	}
+	h.finishUpdate(ctx, stream, newVersion)
+}
+
+// finishUpdate restarts the agent into the version that was just installed.
+func (h *CommandHandler) finishUpdate(ctx context.Context, stream grpcclient.ConnectStream, newVersion string) {
+	// Restarting now would strand running deploys, backups and restores halfway.
+	h.work.close()
+	log.Printf("[update] Version %s installed, waiting for running work before restarting", newVersion)
+	if !h.work.wait(updateDrainTimeout, ctx.Done()) {
+		log.Printf("[update] Work still running, cancelling it to restart")
+	}
 
 	// Send success ACK
 	h.sendUpdateResult(stream, newVersion, true, nil)
@@ -1054,8 +1178,8 @@ func (h *CommandHandler) HandleUpdate(ctx context.Context, stream grpcclient.Con
 	// Brief sleep to let the ACK flush on the wire
 	time.Sleep(500 * time.Millisecond)
 
-	log.Printf("Self-update to %s complete, exiting for restart...", newVersion)
-	os.Exit(0)
+	log.Printf("Self-update to %s complete, shutting down for restart...", newVersion)
+	h.restart()
 }
 
 // sendUpdateResult sends an UpdateResult message back to the control plane.
@@ -1075,9 +1199,7 @@ func (h *CommandHandler) sendUpdateResult(stream grpcclient.ConnectStream, toVer
 			UpdateResult: result,
 		},
 	}
-	if sendErr := stream.Send(msg); sendErr != nil {
-		log.Printf("Failed to send update result: %v", sendErr)
-	}
+	h.sendResult(stream, msg)
 }
 
 // infraContext returns a bounded context for reconfiguring Traefik or
@@ -1101,6 +1223,13 @@ func (h *CommandHandler) HandleEndpoint(ctx context.Context, stream grpcclient.C
 
 	providerName := cmd.GetProvider()
 
+	workDone, ok := h.work.begin()
+	if !ok {
+		h.sendEndpointStatus(stream, cmd, &endpoint.ProviderStatus{Status: "error", Message: errRestarting.Error()})
+		return
+	}
+	defer workDone()
+
 	// For public_direct, ensure Traefik has ACME before proceeding
 	if providerName == "public_direct" && cmd.GetAction() == clankv1.EndpointCommand_ENSURE {
 		if hasACME, err := h.docker.HasACME(ctx); err != nil {
@@ -1109,7 +1238,7 @@ func (h *CommandHandler) HandleEndpoint(ctx context.Context, stream grpcclient.C
 			log.Printf("Upgrading Traefik to ACME for public_direct endpoint")
 			netInfo := sysinfo.CollectNetworkInfo()
 			acmeCtx, cancel := infraContext(ctx)
-			if err := h.docker.ReconfigureTraefikACME(acmeCtx, netInfo.TraefikBindIP()); err != nil {
+			if err := h.docker.ReconfigureTraefikACME(acmeCtx, netInfo.TraefikBindIPs()); err != nil {
 				log.Printf("Warning: ACME reconfiguration failed: %v", err)
 			}
 			cancel()
@@ -1138,7 +1267,11 @@ func (h *CommandHandler) HandleEndpoint(ctx context.Context, stream grpcclient.C
 		}
 	}
 
-	// Send EndpointStatus back to control plane
+	h.sendEndpointStatus(stream, cmd, result)
+}
+
+// sendEndpointStatus reports the outcome of an EndpointCommand.
+func (h *CommandHandler) sendEndpointStatus(stream grpcclient.ConnectStream, cmd *clankv1.EndpointCommand, result *endpoint.ProviderStatus) {
 	diagnostics := result.Diagnostics
 	if diagnostics == nil {
 		diagnostics = map[string]string{}
@@ -1159,14 +1292,19 @@ func (h *CommandHandler) HandleEndpoint(ctx context.Context, stream grpcclient.C
 			},
 		},
 	}
-	if err := stream.Send(msg); err != nil {
-		log.Printf("Failed to send endpoint status: %v", err)
-	}
+	h.sendResult(stream, msg)
 }
 
 // HandleMaintenance processes bounded Docker maintenance commands.
 func (h *CommandHandler) HandleMaintenance(ctx context.Context, stream grpcclient.ConnectStream, cmd *clankv1.MaintenanceCommand) {
 	log.Printf("Handling maintenance command %s: %s", cmd.GetCommandId(), cmd.GetAction())
+
+	workDone, ok := h.work.begin()
+	if !ok {
+		h.sendCommandResult(stream, cmd.GetCommandId(), false, errRestarting.Error())
+		return
+	}
+	defer workDone()
 
 	var (
 		result any
@@ -1202,18 +1340,7 @@ func (h *CommandHandler) HandleMaintenance(ctx context.Context, stream grpcclien
 		}
 	}
 
-	msg := &clankv1.AgentMessage{
-		Payload: &clankv1.AgentMessage_CommandResult{
-			CommandResult: &clankv1.CommandResult{
-				CommandId: cmd.GetCommandId(),
-				Success:   success,
-				Output:    sanitizeUTF8(output),
-			},
-		},
-	}
-	if sendErr := stream.Send(msg); sendErr != nil {
-		log.Printf("Failed to send maintenance result: %v", sendErr)
-	}
+	h.sendCommandResult(stream, cmd.GetCommandId(), success, output)
 }
 
 // HandleTunnelConfig saves tunnel credentials and starts cloudflared.
@@ -1252,8 +1379,15 @@ func (h *CommandHandler) HandleBackup(ctx context.Context, stream grpcclient.Con
 	log.Printf("Handling backup command %s for service %s (type: %s)",
 		cmd.GetCommandId(), cmd.GetServiceSlug(), cmd.GetBackupType())
 
-	executor := backup.NewExecutor(h.docker)
-	result := executor.Execute(ctx, cmd)
+	var result *clankv1.BackupResult
+	if workDone, ok := h.work.begin(); ok {
+		defer workDone()
+		result = backup.NewExecutor(h.docker).Execute(ctx, cmd)
+	} else {
+		result = &clankv1.BackupResult{
+			CommandId: cmd.GetCommandId(), BackupId: cmd.GetBackupId(), ErrorMessage: errRestarting.Error(),
+		}
+	}
 
 	// Sanitize error message for proto marshaling safety
 	if result.ErrorMessage != "" {
@@ -1272,10 +1406,7 @@ func (h *CommandHandler) HandleBackup(ctx context.Context, stream grpcclient.Con
 			BackupResult: result,
 		},
 	}
-	if err := stream.Send(msg); err != nil {
-		log.Printf("Failed to send backup result: %v (queuing)", err)
-		h.queuePendingResult(msg)
-	}
+	h.sendResult(stream, msg)
 }
 
 // HandlePushImage tags a local image and pushes it to the Clank registry.
@@ -1294,11 +1425,15 @@ func (h *CommandHandler) HandlePushImage(ctx context.Context, stream grpcclient.
 				},
 			},
 		}
-		if err := stream.Send(msg); err != nil {
-			log.Printf("Failed to send push result: %v (queuing)", err)
-			h.queuePendingResult(msg)
-		}
+		h.sendResult(stream, msg)
 	}
+
+	workDone, ok := h.work.begin()
+	if !ok {
+		sendResult(false, errRestarting.Error(), "")
+		return
+	}
+	defer workDone()
 
 	// Resolve registry auth — prefer command-supplied, fallback to config.
 	var auth *docker.RegistryAuth

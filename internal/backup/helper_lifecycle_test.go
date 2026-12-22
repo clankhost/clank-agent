@@ -80,6 +80,11 @@ func (d *shellDocker) RunContainer(ctx context.Context, opts docker.RunOpts) (st
 		return "", err
 	}
 	args := append([]string{"-c"}, opts.Command...)
+	for _, v := range opts.Volumes { // a restore target is the directory vol/<volume name>
+		if v.MountPath == "/target" {
+			args[1] = strings.ReplaceAll(args[1], "/target", "vol/"+v.Name)
+		}
+	}
 	for i := 3; i < len(args); i++ { // positional args: container path -> relative path
 		if strings.HasPrefix(args[i], "/backups") || strings.HasPrefix(args[i], "/src") {
 			args[i] = strings.TrimPrefix(args[i], "/")

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/clankhost/clank-agent/internal/docker"
@@ -146,7 +147,7 @@ type DockerClient interface {
 	FindContainerByName(ctx context.Context, name string) (string, string, error)
 	FindTraefikContainer(ctx context.Context) string
 	HasACME(ctx context.Context) (bool, error)
-	ReconfigureTraefikACME(ctx context.Context, publicIP string) error
+	ReconfigureTraefikACME(ctx context.Context, bindIPs []string) error
 	ConnectToNetworkIfNeeded(ctx context.Context, containerID, networkName string) error
 	PullImage(ctx context.Context, img string, auth *docker.RegistryAuth, onLog func(string)) error
 	InspectImage(ctx context.Context, imageRef string) (*docker.ImageMeta, error)
@@ -158,6 +159,7 @@ type DockerClient interface {
 	GetHealthStatus(ctx context.Context, containerID string) string
 	GetStartupLogs(ctx context.Context, containerID string, tailLines int) (string, error)
 	StopAndRemove(ctx context.Context, containerID string) error
+	VolumeExists(ctx context.Context, name string) (bool, error)
 }
 
 var _ DockerClient = (*docker.Manager)(nil)
@@ -371,8 +373,8 @@ func (d *Deployer) EnsureTraefikACME(ctx context.Context) error {
 		return nil
 	}
 	log.Printf("Traefik is missing ACME configuration — reconfiguring...")
-	bindIP := sysinfo.CollectNetworkInfo().TraefikBindIP()
-	if err := d.docker.ReconfigureTraefikACME(ctx, bindIP); err != nil {
+	bindIPs := sysinfo.CollectNetworkInfo().TraefikBindIPs()
+	if err := d.docker.ReconfigureTraefikACME(ctx, bindIPs); err != nil {
 		return fmt.Errorf("reconfiguring traefik for ACME: %w", err)
 	}
 	return nil
@@ -452,6 +454,72 @@ func extractControlEnvAndSanitize(rawEnv map[string]string) (int, string, map[st
 	return replicas, serviceID, cleanEnv
 }
 
+const (
+	rollbackTimeout = 30 * time.Second // removing one new container
+	sweepTimeout    = 2 * time.Minute  // removing all old containers
+)
+
+// removeNewContainer removes a container that was started by a deploy which did
+// not succeed. It works even if ctx is what ended the deploy: otherwise the
+// unverified container would keep sharing traffic with the current version.
+func (d *Deployer) removeNewContainer(ctx context.Context, id, name string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
+	log.Printf("Rolling back new container %s (%s)", name, shortID(id, 12))
+	if err := d.docker.StopAndRemove(ctx, id); err != nil {
+		log.Printf("Warning: failed to remove new container %s: %v", name, err)
+	}
+}
+
+// autoVolumeName picks the Docker volume for a path the image declares as
+// VOLUME. New names are scoped to the project; older agents used only the
+// service slug, so a volume under that name is kept if it holds this service's
+// data. existing are all containers with the service's slug, in any project.
+func (d *Deployer) autoVolumeName(ctx context.Context, existing []docker.ContainerRef, ns, serviceID string, opts DeployOpts, volPath string) (string, error) {
+	suffix := "-vol-" + strings.ReplaceAll(strings.TrimPrefix(volPath, "/"), "/", "-")
+	scoped := ns + suffix
+	legacy := "clank-" + opts.ServiceSlug + suffix
+	if scoped == legacy {
+		return scoped, nil
+	}
+
+	// What the service's own containers mount is authoritative.
+	legacyTaken := false
+	for _, c := range existing {
+		own := containerBelongsToService(c, serviceID, opts.ProjectNetwork)
+		for _, v := range c.Volumes {
+			if own && v.MountPath == volPath && (v.Name == scoped || v.Name == legacy) {
+				return v.Name, nil
+			}
+			if !own && v.Name == legacy {
+				legacyTaken = true
+			}
+		}
+	}
+	if legacyTaken {
+		return scoped, nil
+	}
+
+	// No container left to ask, e.g. after a failed recreate. Prefer the scoped
+	// volume, but never silently start empty next to unclaimed legacy data.
+	for _, name := range []string{scoped, legacy} {
+		exists, err := d.docker.VolumeExists(ctx, name)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			return name, nil
+		}
+	}
+	return scoped, nil
+}
+
+// BelongsToService reports whether a container with these labels belongs to the
+// given service. See containerBelongsToService.
+func BelongsToService(labels map[string]string, serviceID, projectNetwork string) bool {
+	return containerBelongsToService(docker.ContainerRef{Labels: labels}, serviceID, projectNetwork)
+}
+
 // containerBelongsToService reports whether a candidate container (already
 // matched by clank.service_slug) belongs to the deploying service/project and
 // is safe to sweep. Containers belonging to a different clank.service_id (or
@@ -491,9 +559,13 @@ func (d *Deployer) sweepStaleContainers(ctx context.Context, serviceSlug, servic
 
 // sweepStaleContainersExcept stops and removes all containers belonging to this
 // service (matching clank.service_slug=<serviceSlug> and scoped by serviceID /
-// projectNetwork) whose ID is not in keepIDs.
+// projectNetwork) whose ID is not in keepIDs. It runs to completion even if ctx
+// ends: the new version is already verified, and stopping halfway would leave
+// both versions serving.
 // Returns the number of stale containers removed.
 func (d *Deployer) sweepStaleContainersExcept(ctx context.Context, serviceSlug, serviceID, projectNetwork string, keepIDs map[string]struct{}) int {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepTimeout)
+	defer cancel()
 	containers, err := d.docker.FindAllContainersByLabel(ctx, "clank.service_slug", serviceSlug)
 	if err != nil {
 		log.Printf("Warning: could not list containers for stale cleanup (%s): %v", serviceSlug, err)
@@ -560,16 +632,6 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		}
 	}
 
-	useBlueGreen := (replicas > 1 || shouldBlueGreen(opts)) && len(oldContainers) > 0
-
-	// Recreate deploys leave the old containers alone until everything that can
-	// fail (pull, inspect, companions, volume prep) is done; see below.
-	recreate := len(oldContainers) > 0 && !useBlueGreen
-	if useBlueGreen {
-		log.Printf("Blue-green deploy: %d existing container(s) stay up until new passes health checks", len(oldContainers))
-		onProgress("deploying", "Starting new container (current version remains active)", "", "")
-	}
-
 	// Pull image if not locally built
 	if opts.ImageTag != "" && !strings.HasPrefix(opts.ImageTag, "clank-") {
 		if opts.OnLog != nil {
@@ -591,7 +653,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	// === Phase A: Image introspection (best-effort) ===
 	imageMeta, err := d.docker.InspectImage(ctx, opts.ImageTag)
 	if err != nil {
-		if recreate {
+		if len(oldContainers) > 0 && replicas == 1 && !shouldBlueGreen(opts) {
 			// The image may not exist locally; don't trade a running service for it.
 			return result, fmt.Errorf("inspecting image %s (current version left running): %w", opts.ImageTag, err)
 		}
@@ -614,6 +676,10 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	}
 	result.EffectivePort = effectivePort
 
+	// Project-scoped namespace for container names, auto-detected volumes and
+	// Traefik routers/services/middlewares.
+	ns := traefikNamespace(opts.ProjectNetwork, opts.ServiceSlug, serviceID)
+
 	// === Volume auto-detection from image VOLUME directives ===
 	// If the image declares VOLUME paths that aren't already covered by
 	// explicit volume config from the API, create deterministically-named
@@ -631,9 +697,10 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 				log.Printf("Skipping auto-detected volume at blocked path: %s", volPath)
 				continue
 			}
-			sanitized := strings.TrimPrefix(volPath, "/")
-			sanitized = strings.ReplaceAll(sanitized, "/", "-")
-			volName := fmt.Sprintf("clank-%s-vol-%s", opts.ServiceSlug, sanitized)
+			volName, err := d.autoVolumeName(ctx, allSlugContainers, ns, serviceID, opts, volPath)
+			if err != nil {
+				return result, fmt.Errorf("choosing volume for %s: %w", volPath, err)
+			}
 			opts.Volumes = append(opts.Volumes, docker.VolumeMount{
 				Name:      volName,
 				MountPath: volPath,
@@ -642,8 +709,21 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		}
 	}
 
-	// Project-scoped namespace for container names and Traefik routers/services/middlewares.
-	ns := traefikNamespace(opts.ProjectNetwork, opts.ServiceSlug, serviceID)
+	// Containers must never share a volume, neither replicas with each other nor
+	// a new version with the old one. Only now are all volumes known.
+	if replicas > 1 && len(opts.Volumes) > 0 {
+		return result, fmt.Errorf("cannot run %d replicas: the service stores data in a volume at %s, which replicas would corrupt by sharing — set replicas to 1",
+			replicas, opts.Volumes[0].MountPath)
+	}
+	useBlueGreen := (replicas > 1 || shouldBlueGreen(opts)) && len(oldContainers) > 0
+
+	// Recreate deploys leave the old containers alone until everything that can
+	// fail (pull, inspect, companions, volume prep) is done; see below.
+	recreate := len(oldContainers) > 0 && !useBlueGreen
+	if useBlueGreen {
+		log.Printf("Blue-green deploy: %d existing container(s) stay up until new passes health checks", len(oldContainers))
+		onProgress("deploying", "Starting new container (current version remains active)", "", "")
+	}
 
 	// Generate Traefik labels using the effective port.
 	// isHTTP defaults to true (assume HTTP until probing proves otherwise).
@@ -662,26 +742,6 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 
 	// Container name
 	containerName := fmt.Sprintf("%s-%s", ns, shortID(opts.DeploymentID, 8))
-
-	// Fast path: if a container with this exact name already exists and is
-	// running, this is a retry for the same deployment (stream broke before
-	// progress was delivered). Ensure Traefik is wired up and report success.
-	// Recreate deploys always replace the container instead.
-	if existingID, _, findErr := d.docker.FindContainerByName(ctx, containerName); !recreate && findErr == nil && existingID != "" {
-		ci, inspErr := d.docker.InspectContainer(ctx, existingID)
-		if inspErr == nil && ci != nil && ci.State == "running" {
-			log.Printf("Container %s already running (id: %s) — reporting active immediately", containerName, shortID(existingID, 12))
-			d.prepareTraefikForRouting(ctx, opts)
-			d.waitForTraefikReady(ctx, opts, opts.HealthConfig.Path, opts.OnLog)
-			result.Inspection = ci
-			// Get image digest if available
-			if digest, err := d.docker.GetImageDigest(ctx, opts.ImageTag); err == nil {
-				result.ImageDigest = digest
-			}
-			onProgress("active", "Container already running (reconnect fast path)", shortID(existingID, 12), containerName)
-			return result, nil
-		}
-	}
 
 	// Auto-inject endpoint-aware env vars (base path, image-specific config).
 	// Runs BEFORE CMD extraction so image handlers can provide default CMDs.
@@ -793,22 +853,38 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		log.Printf("Cleaned up %d stale container(s) for service %s before recreate", removed, opts.ServiceSlug)
 	}
 
+	// If a container with this exact name is already running, this is a retry of
+	// the same deployment after its progress was lost (agent restart, broken
+	// stream). Reuse the container, but verify it like a new one: the earlier
+	// attempt may have ended before its health checks and sweep. Recreate
+	// deploys have just removed it.
+	var containerID string
+	if existingID, _, findErr := d.docker.FindContainerByName(ctx, containerName); !recreate && findErr == nil && existingID != "" {
+		if ci, inspErr := d.docker.InspectContainer(ctx, existingID); inspErr == nil && ci != nil && ci.State == "running" {
+			log.Printf("Container %s already running (id: %s), resuming its deployment", containerName, shortID(existingID, 12))
+			containerID = existingID
+		}
+	}
+
 	// Start container on the project network (isolated) with slug alias for DNS
-	containerID, err := d.docker.RunContainer(ctx, docker.RunOpts{
-		Image:         opts.ImageTag,
-		Name:          containerName,
-		Env:           opts.Env,
-		Port:          effectivePort,
-		Labels:        labels,
-		Network:       primaryNetwork,
-		NetworkAlias:  opts.ServiceSlug,
-		CPULimit:      cpuLimit,
-		MemoryLimitMB: memoryLimitMB,
-		Command:       cmdOverride,
-		Entrypoint:    entrypointOverride,
-		Volumes:       opts.Volumes,
-		Healthcheck:   injectedHealthcheck,
-	})
+	err = nil
+	if containerID == "" {
+		containerID, err = d.docker.RunContainer(ctx, docker.RunOpts{
+			Image:         opts.ImageTag,
+			Name:          containerName,
+			Env:           opts.Env,
+			Port:          effectivePort,
+			Labels:        labels,
+			Network:       primaryNetwork,
+			NetworkAlias:  opts.ServiceSlug,
+			CPULimit:      cpuLimit,
+			MemoryLimitMB: memoryLimitMB,
+			Command:       cmdOverride,
+			Entrypoint:    entrypointOverride,
+			Volumes:       opts.Volumes,
+			Healthcheck:   injectedHealthcheck,
+		})
+	}
 	if err != nil {
 		// Container name conflict — adopt the existing container if it's from a prior attempt
 		// for the same deployment (duplicate dispatch from reconnect).
@@ -823,6 +899,27 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		if err != nil {
 			return result, fmt.Errorf("starting container: %w", err)
 		}
+	}
+
+	// Until the new container is verified, every return below must remove it.
+	// After a recreate it is the only version left, so there only a definite
+	// failure removes it, not an expired or cancelled ctx.
+	settled := false
+	discard := func() {
+		if !settled {
+			settled = true
+			d.removeNewContainer(ctx, containerID, containerName)
+		}
+	}
+	defer func() {
+		if !recreate {
+			discard()
+		}
+	}()
+	// promote keeps the new container and removes every other one.
+	promote := func() int {
+		settled = true
+		return d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
 	}
 
 	if opts.ProjectNetwork != "" {
@@ -870,10 +967,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			} else {
 				result.StartupLogs = logs
 			}
-			// Remove the crashed container
-			if stopErr := d.docker.StopAndRemove(ctx, containerID); stopErr != nil {
-				log.Printf("Warning: failed to remove crashed container: %v", stopErr)
-			}
+			discard()
 			msg := fmt.Sprintf("Container crashed on startup (exit code %d)", ci.ExitCode)
 			if ci.OOMKilled {
 				msg = "Container killed: out of memory (OOMKilled)"
@@ -905,9 +999,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			if logErr == nil {
 				result.StartupLogs = logs
 			}
-			if stopErr := d.docker.StopAndRemove(ctx, containerID); stopErr != nil {
-				log.Printf("Warning: failed to remove crashed container: %v", stopErr)
-			}
+			discard()
 			msg := fmt.Sprintf("Container crashed on startup (exit code %d)", ci2.ExitCode)
 			if ci2.OOMKilled {
 				msg = "Container killed: out of memory (OOMKilled)"
@@ -983,7 +1075,10 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		result, passedAttempt, err := d.runHTTPHealthChecks(ctx, result, containerID, containerName, ip, effectivePort, hc, opts.OnLog)
 		if err != nil {
 			// Health check failed. In blue-green mode, old containers are still
-			// serving traffic — runHTTPHealthChecks already stopped the new one.
+			// serving traffic.
+			if ctx.Err() == nil {
+				discard()
+			}
 			if useBlueGreen {
 				log.Printf("Blue-green deploy failed: existing container(s) for %s continue serving", opts.ServiceSlug)
 			}
@@ -1007,7 +1102,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 				}
 			}
 		}
-		if cleaned := d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID); cleaned > 0 {
+		if cleaned := promote(); cleaned > 0 {
 			onProgress("deploying", "Traffic switched to new version", "", "")
 		}
 
@@ -1028,16 +1123,19 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			hc.Path = autoPath
 			result, passedAttempt, err := d.runHTTPHealthChecks(ctx, result, containerID, containerName, ip, effectivePort, hc, opts.OnLog)
 			if err != nil {
+				if ctx.Err() == nil {
+					discard()
+				}
 				return result, err
 			}
-			d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+			promote()
 			d.prepareTraefikForRouting(ctx, opts)
 			d.waitForTraefikReady(ctx, opts, autoPath, opts.OnLog)
 			onProgress("active", fmt.Sprintf("Health check passed (attempt %d)", passedAttempt), shortID(containerID, 12), containerName)
 			return result, nil
 		}
 		// HTTP but no health path found — sweep any stale containers, wait briefly for Traefik then mark active
-		d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+		promote()
 		d.prepareTraefikForRouting(ctx, opts)
 		d.waitForTraefikReady(ctx, opts, "/", opts.OnLog)
 		log.Println("HTTP port responding, no health path found — marking active")
@@ -1057,13 +1155,13 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 				result.StartupLogs = logs
 				return result, fmt.Errorf("database health check failed: %w", err)
 			}
-			d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+			promote()
 			log.Println("Docker HEALTHCHECK passed — marking active")
 			onProgress("active", "Deployment active (database health check passed)", shortID(containerID, 12), containerName)
 			return result, nil
 		}
 		// No HEALTHCHECK — TCP connect = healthy (existing behavior)
-		d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+		promote()
 		log.Println("TCP-only service — connection successful, marking active")
 		onProgress("active", "Deployment active (TCP port responding)", shortID(containerID, 12), containerName)
 		return result, nil
@@ -1125,9 +1223,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 					result.StartupLogs = cLogs
 				}
 				log.Printf("Container exited during startup wait (state=%s exit=%d oom=%v)", ci2.State, ci2.ExitCode, ci2.OOMKilled)
-				if stopErr := d.docker.StopAndRemove(ctx, containerID); stopErr != nil {
-					log.Printf("Warning: failed to remove container: %v", stopErr)
-				}
+				discard()
 				msg := fmt.Sprintf("Container exited during startup (exit code %d)", ci2.ExitCode)
 				if ci2.OOMKilled {
 					msg = "Container killed: out of memory (OOMKilled)"
@@ -1138,7 +1234,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			proto := docker.ProbePort(ctx, ip, effectivePort)
 			if proto == "http" || (proto == "tcp" && injectedHealthcheck == nil) {
 				log.Printf("Port %d now responding (%s) on attempt %d", effectivePort, proto, attempt)
-				d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+				promote()
 				if proto == "http" {
 					probePath := hc.Path
 					if probePath == "" {
@@ -1158,7 +1254,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 					result.StartupLogs = logs
 					return result, fmt.Errorf("database health check failed: %w", err)
 				}
-				d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+				promote()
 				onProgress("active", "Deployment active (database health check passed)", shortID(containerID, 12), containerName)
 				return result, nil
 			}
@@ -1189,9 +1285,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			result.StartupLogs = logs
 		}
 		log.Printf("Stopping failed container %s — port never opened", containerName)
-		if stopErr := d.docker.StopAndRemove(ctx, containerID); stopErr != nil {
-			log.Printf("Warning: failed to remove container: %v", stopErr)
-		}
+		discard()
 
 		errMsg := fmt.Sprintf("port %d never opened after %d attempts (~%ds total)", effectivePort, retries, retries*interval)
 		if len(openPorts) > 0 {
@@ -1201,7 +1295,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	}
 
 	// Fallback: skip health checks
-	d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+	promote()
 	log.Println("Health check skipped (no path configured, port status unknown)")
 	onProgress("active", "Deployment active (health check skipped)", shortID(containerID, 12), containerName)
 	return result, nil
@@ -1239,14 +1333,18 @@ func (d *Deployer) deployMultiReplica(
 ) (*DeployResult, error) {
 	started := make([]startedReplica, 0, replicas)
 
-	cleanupStarted := func() {
-		for _, rep := range started {
-			log.Printf("Rolling back new replica %s (%s)", rep.name, shortID(rep.id, 12))
-			if stopErr := d.docker.StopAndRemove(ctx, rep.id); stopErr != nil {
-				log.Printf("Warning: failed to remove rolled-back replica %s: %v", rep.name, stopErr)
-			}
+	// Until all replicas are verified, every return must remove them.
+	verified := false
+	defer func() {
+		if verified {
+			return
 		}
-	}
+		var wg sync.WaitGroup
+		for _, rep := range started {
+			wg.Go(func() { d.removeNewContainer(ctx, rep.id, rep.name) })
+		}
+		wg.Wait()
+	}()
 
 	shortDeploy := shortID(opts.DeploymentID, 8)
 	for i := 0; i < replicas; i++ {
@@ -1282,7 +1380,6 @@ func (d *Deployer) deployMultiReplica(
 				}
 			}
 			if err != nil {
-				cleanupStarted()
 				return result, fmt.Errorf("starting replica %d/%d (%s): %w", i+1, replicas, replicaName, err)
 			}
 		}
@@ -1313,7 +1410,6 @@ func (d *Deployer) deployMultiReplica(
 	if crashDelay > 0 {
 		select {
 		case <-ctx.Done():
-			cleanupStarted()
 			return result, ctx.Err()
 		case <-time.After(crashDelay):
 		}
@@ -1334,7 +1430,6 @@ func (d *Deployer) deployMultiReplica(
 			if logs, logErr := d.docker.GetStartupLogs(ctx, rep.id, 100); logErr == nil {
 				result.StartupLogs = logs
 			}
-			cleanupStarted()
 			msg := fmt.Sprintf("Replica %s crashed on startup (exit code %d)", rep.name, ci.ExitCode)
 			if ci.OOMKilled {
 				msg = fmt.Sprintf("Replica %s killed: out of memory (OOMKilled)", rep.name)
@@ -1364,7 +1459,6 @@ func (d *Deployer) deployMultiReplica(
 				if logs, logErr := d.docker.GetStartupLogs(ctx, rep.id, 100); logErr == nil {
 					result.StartupLogs = logs
 				}
-				cleanupStarted()
 				msg := fmt.Sprintf("Replica %s crashed on startup (exit code %d)", rep.name, ci2.ExitCode)
 				if ci2.OOMKilled {
 					msg = fmt.Sprintf("Replica %s killed: out of memory (OOMKilled)", rep.name)
@@ -1377,7 +1471,6 @@ func (d *Deployer) deployMultiReplica(
 			if logs, logErr := d.docker.GetStartupLogs(ctx, rep.id, 100); logErr == nil {
 				result.StartupLogs = logs
 			}
-			cleanupStarted()
 			return result, fmt.Errorf("getting IP for replica %s: %w", rep.name, ipErr)
 		}
 		rep.ip = ip
@@ -1423,7 +1516,6 @@ func (d *Deployer) deployMultiReplica(
 				if useBlueGreen {
 					log.Printf("Multi-replica deploy failed on replica %d/%d (%s): existing container(s) for %s continue serving", idx+1, replicas, rep.name, opts.ServiceSlug)
 				}
-				cleanupStarted()
 				return result, fmt.Errorf("replica %d/%d (%s): %w", idx+1, replicas, rep.name, err)
 			}
 		}
@@ -1441,7 +1533,6 @@ func (d *Deployer) deployMultiReplica(
 			for attempt := 1; attempt <= retries; attempt++ {
 				select {
 				case <-ctx.Done():
-					cleanupStarted()
 					return result, ctx.Err()
 				case <-time.After(time.Duration(interval) * time.Second):
 				}
@@ -1451,7 +1542,6 @@ func (d *Deployer) deployMultiReplica(
 					if logs, logErr := d.docker.GetStartupLogs(ctx, rep.id, 100); logErr == nil {
 						result.StartupLogs = logs
 					}
-					cleanupStarted()
 					return result, fmt.Errorf("replica %d/%d (%s) exited during startup (exit code %d)", idx+1, replicas, rep.name, ci2.ExitCode)
 				}
 				proto := docker.ProbePort(ctx, rep.ip, effectivePort)
@@ -1464,7 +1554,6 @@ func (d *Deployer) deployMultiReplica(
 				if logs, logErr := d.docker.GetStartupLogs(ctx, rep.id, 100); logErr == nil {
 					result.StartupLogs = logs
 				}
-				cleanupStarted()
 				return result, fmt.Errorf("replica %d/%d (%s): port %d never opened after %d attempts", idx+1, replicas, rep.name, effectivePort, retries)
 			}
 		}
@@ -1483,6 +1572,8 @@ func (d *Deployer) deployMultiReplica(
 			}
 		}
 	}
+
+	verified = true
 
 	// Sweep all stale containers for this service slug outside the new replica ID set
 	// BEFORE waiting for Traefik route readiness so old routers don't conflict.
@@ -1593,7 +1684,8 @@ func (d *Deployer) waitForDockerHealthy(ctx context.Context, containerID string,
 	return fmt.Errorf("timed out waiting for Docker HEALTHCHECK to pass after %v", timeout)
 }
 
-// runHTTPHealthChecks performs traditional HTTP health checks and handles failure cleanup.
+// runHTTPHealthChecks performs traditional HTTP health checks. The caller removes
+// the container on failure.
 // Returns the DeployResult, the 1-based attempt number that succeeded, and any error.
 func (d *Deployer) runHTTPHealthChecks(
 	ctx context.Context,
@@ -1651,18 +1743,12 @@ func (d *Deployer) runHTTPHealthChecks(
 		}
 	}
 
-	// Capture startup logs before removing
+	// Capture startup logs before the caller removes the container
 	logs, logErr := d.docker.GetStartupLogs(ctx, containerID, 100)
 	if logErr != nil {
 		log.Printf("Warning: failed to capture startup logs: %v", logErr)
 	} else {
 		result.StartupLogs = logs
-	}
-
-	// Stop the failed container so Traefik doesn't route traffic to it.
-	log.Printf("Stopping failed container %s after health check failure", containerName)
-	if stopErr := d.docker.StopAndRemove(ctx, containerID); stopErr != nil {
-		log.Printf("Warning: failed to remove unhealthy container: %v", stopErr)
 	}
 
 	return result, 0, fmt.Errorf("health checks failed after %d attempts", hc.Retries)

@@ -413,7 +413,7 @@ func TestRestoreVolumePositionalArgsAndTraversalRejection(t *testing.T) {
 		if len(volContainer.Command) < 4 || volContainer.Command[1] != "--" {
 			t.Fatalf("expected positional args with '--', got %v", volContainer.Command)
 		}
-		if !strings.Contains(volContainer.Command[0], `tar -xzf "$1" -C /target`) {
+		if volContainer.Command[0] != restoreVolumeScript {
 			t.Fatalf("unexpected command script: %q", volContainer.Command[0])
 		}
 		if volContainer.Command[2] != "/backups/proj/svc/bkp-vol-1/clank-proj-svc-data.tar.gz" {

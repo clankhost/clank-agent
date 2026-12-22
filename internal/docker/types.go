@@ -57,12 +57,14 @@ type NetworkInfo struct {
 	Name string
 }
 
-// ContainerRef identifies a Docker container by ID, name, state, and labels.
+// ContainerRef identifies a Docker container by ID, name, state, labels, and
+// mounted named volumes.
 type ContainerRef struct {
-	ID     string
-	Name   string
-	State  string
-	Labels map[string]string
+	ID      string
+	Name    string
+	State   string
+	Labels  map[string]string
+	Volumes []VolumeMount
 }
 
 // ExecResult holds the result of running a command inside a container.

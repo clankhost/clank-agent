@@ -30,7 +30,14 @@ func ProbePort(ctx context.Context, ip string, port int) string {
 	conn.Close()
 
 	// Try HTTP GET
-	client := &http.Client{Timeout: probeHTTPTimeout}
+	client := &http.Client{
+		Timeout: probeHTTPTimeout,
+		// A redirect already proves the port speaks HTTP. Its target may not be
+		// reachable yet (e.g. a public URL without DNS or a certificate).
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	url := fmt.Sprintf("http://%s/", addr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

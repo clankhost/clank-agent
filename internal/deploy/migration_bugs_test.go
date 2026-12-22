@@ -185,7 +185,7 @@ func (o *orderingDocker) HasACME(ctx context.Context) (bool, error) {
 	return o.hasACME, nil
 }
 
-func (o *orderingDocker) ReconfigureTraefikACME(ctx context.Context, publicIP string) error {
+func (o *orderingDocker) ReconfigureTraefikACME(ctx context.Context, bindIPs []string) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.reconfigureCount++

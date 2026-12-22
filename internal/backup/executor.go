@@ -87,6 +87,9 @@ type dockerManager interface {
 	ContainerExec(context.Context, string, []string) (int, string, error)
 	RunContainer(context.Context, docker.RunOpts) (string, error)
 	StopAndRemove(context.Context, string) error
+	StopContainer(context.Context, string) error
+	StartContainer(context.Context, string) error
+	RunningContainersUsingVolume(context.Context, string) ([]string, error)
 	WaitContainer(context.Context, string) (int64, error)
 	ContainerOutput(context.Context, string) (io.ReadCloser, error)
 	CopyFromContainer(context.Context, string, string) (io.ReadCloser, error)
@@ -417,16 +420,36 @@ func (e *Executor) runDumpViaHelper(ctx context.Context, cmd *clankv1.BackupComm
 		return 0, fmt.Errorf("dump helper exited with code %d", exitCode)
 	}
 
-	// Get size via a quick check
-	sizeOut, err := e.execInHelper(ctx, `stat -c %s -- "$1" 2>/dev/null || echo 0`, outPath)
+	size, err := e.filesSize(ctx, outPath)
 	if err != nil {
-		return 0, nil // size unknown but backup succeeded
+		return 0, fmt.Errorf("checking dump size: %w", err)
 	}
-	var size int64
-	fmt.Sscanf(strings.TrimSpace(sizeOut), "%d", &size)
-
+	if size == 0 {
+		return 0, fmt.Errorf("dump is empty")
+	}
 	return size, nil
 }
+
+// filesSize returns the total size in bytes of files in the backup volume.
+func (e *Executor) filesSize(ctx context.Context, paths ...string) (int64, error) {
+	out, err := e.execInHelper(ctx, `total=0
+for f in "$@"; do
+  size="$(stat -c %s -- "$f")" || exit 1
+  total=$((total + size))
+done
+echo "$total"`, paths...)
+	if err != nil {
+		return 0, err
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("unexpected size output: %w", err)
+	}
+	return size, nil
+}
+
+// volumeArchiveName is the backup file that holds the named volume.
+func volumeArchiveName(volume string) string { return volume + ".tar.gz" }
 
 // volumeBackup tars the service's mounted volumes into the backup directory.
 func (e *Executor) volumeBackup(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string) (int64, []string, error) {
@@ -438,37 +461,43 @@ func (e *Executor) volumeBackup(ctx context.Context, cmd *clankv1.BackupCommand,
 	log.Printf("Running volume backup for %s (%d volumes)", cmd.GetServiceSlug(), len(volumeMounts))
 
 	var mounts []docker.VolumeMount
-	var tarPaths []string
-	var files []string
+	var tarArgs []string // source directory and archive path of each volume
+	var files, archives []string
+	backupRoot := path.Join("/backups", backupDir)
 
 	// Mount backup volume + all service volumes
 	mounts = append(mounts, docker.VolumeMount{Name: backupVolumeName, MountPath: "/backups"})
 	for i, vm := range volumeMounts {
+		if err := validateBackupSegment("volume_name", vm.GetName()); err != nil {
+			return 0, nil, err
+		}
 		srcPath := fmt.Sprintf("/src%d", i)
 		mounts = append(mounts, docker.VolumeMount{Name: vm.GetName(), MountPath: srcPath})
-		tarPaths = append(tarPaths, srcPath)
 
-		// Each volume gets its own tar file
-		tarName := fmt.Sprintf("volume_%d.tar.gz", i)
+		// Each volume gets its own tar file, named after the volume so that a
+		// restore finds it even if the service's mounts have changed since.
+		tarName := volumeArchiveName(vm.GetName())
+		archive := path.Join(backupRoot, tarName)
+		tarArgs = append(tarArgs, srcPath, archive)
 		files = append(files, tarName)
+		archives = append(archives, archive)
 	}
 
-	backupRoot := path.Join("/backups", backupDir)
 	script := `set -e
 backup_dir="$1"
 shift
 mkdir -p -- "$backup_dir"
-i=0
-for src in "$@"; do
-  out="$backup_dir/volume_${i}.tar.gz"
+while [ "$#" -gt 0 ]; do
+  src="$1"
+  out="$2"
+  shift 2
   tar czf "$out.tmp" -C "$src" . || { rc=$?; rm -f -- "$out.tmp"; exit "$rc"; }
   mv -f -- "$out.tmp" "$out"
-  i=$((i + 1))
 done`
 
-	command := make([]string, 0, 3+len(tarPaths))
+	command := make([]string, 0, 3+len(tarArgs))
 	command = append(command, script, "--", backupRoot)
-	command = append(command, tarPaths...)
+	command = append(command, tarArgs...)
 
 	helperName := fmt.Sprintf("clank-backup-vol-%s", shortID(cmd.GetBackupId(), 8))
 	helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
@@ -491,13 +520,10 @@ done`
 		return 0, nil, fmt.Errorf("volume backup helper exited with code %d", exitCode)
 	}
 
-	// Get total size
-	sizeOut, err := e.execInHelper(ctx, `du -sb -- "$1" | cut -f1`, backupRoot+"/")
-	var totalSize int64
-	if err == nil {
-		fmt.Sscanf(strings.TrimSpace(sizeOut), "%d", &totalSize)
+	totalSize, err := e.filesSize(ctx, archives...)
+	if err != nil {
+		return 0, nil, fmt.Errorf("checking volume archive size: %w", err)
 	}
-
 	return totalSize, files, nil
 }
 
@@ -513,6 +539,17 @@ func (e *Executor) writeMetadata(ctx context.Context, cmd *clankv1.BackupCommand
 		"size_bytes":    size,
 		"files":         files,
 		"created_at":    time.Now().UTC().Format(time.RFC3339),
+	}
+	if cmd.GetBackupType() != "database" {
+		volumes := make([]map[string]string, 0, len(cmd.GetVolumeMounts()))
+		for _, vm := range cmd.GetVolumeMounts() {
+			volumes = append(volumes, map[string]string{
+				"name":       vm.GetName(),
+				"mount_path": vm.GetMountPath(),
+				"archive":    volumeArchiveName(vm.GetName()),
+			})
+		}
+		meta["volumes"] = volumes
 	}
 	metaJSON, err := json.Marshal(meta)
 	if err != nil {

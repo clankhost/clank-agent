@@ -94,7 +94,7 @@ func TestReconfigureTraefikNeverStrandsTheHost(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr := newTestDockerManager(t, tc.daemon)
-			err := mgr.ReconfigureTraefikACME(context.Background(), "")
+			err := mgr.ReconfigureTraefikACME(context.Background(), nil)
 			if (err != nil) != tc.wantErr || !slices.Equal(tc.daemon.calls, tc.want) {
 				t.Fatalf("err=%v calls=%v, want error=%v calls=%v", err, tc.daemon.calls, tc.wantErr, tc.want)
 			}
@@ -106,7 +106,7 @@ func TestReconfigureTraefikFinishesSwapWhenStreamIsRecycled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	daemon := &singletonDaemon{pulledImage: "v2", onStop: cancel}
-	if err := newTestDockerManager(t, daemon).ReconfigureTraefikACME(ctx, ""); err != nil {
+	if err := newTestDockerManager(t, daemon).ReconfigureTraefikACME(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(daemon.calls, swapped) {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 )
@@ -57,7 +58,7 @@ func TestContainerOutputOmitsTimestamps(t *testing.T) {
 		t.Fatalf("ContainerOutput() error = %v", err)
 	}
 	_ = output.Close()
-	logs, err := mgr.ContainerLogs(context.Background(), "cid", false, "all")
+	logs, err := mgr.ContainerLogs(context.Background(), "cid", false, "all", time.Time{})
 	if err != nil {
 		t.Fatalf("ContainerLogs() error = %v", err)
 	}
