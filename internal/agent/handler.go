@@ -54,11 +54,8 @@ type CommandHandler struct {
 	pendingMu      sync.Mutex
 	pendingResults []*clankv1.AgentMessage
 
-	// activeDeploysMu guards activeDeploys — slugs with in-progress or
-	// recently completed deploys. REMOVE commands for these slugs are
-	// skipped to prevent stale cleanup commands from killing containers.
-	activeDeploysMu sync.Mutex
-	activeDeploys   map[string]time.Time // value = expiry time
+	// serviceOps serializes deploys and removals of the same service slug.
+	serviceOps serviceOps
 
 	// deploymentsMu guards deploymentsSeen — deployment IDs that are
 	// currently being processed or were recently completed. Prevents
@@ -145,6 +142,35 @@ func sanitizeUTF8(s string) string {
 	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
+// maxStartupLogBytes caps the startup logs attached to a deploy result.
+const maxStartupLogBytes = 4096
+
+// truncateUTF8 returns valid UTF-8 of at most maxBytes, never splitting a character.
+func truncateUTF8(s string, maxBytes int) string {
+	s = sanitizeUTF8(s)
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
+
+// stripUnsendable makes a deploy result marshalable by dropping its optional
+// free-form fields. Returns false if msg is not a deploy result.
+func stripUnsendable(msg *clankv1.AgentMessage) bool {
+	dp := msg.GetDeployProgress()
+	if dp == nil {
+		return false
+	}
+	dp.StartupLogs = ""
+	dp.DetailsJson = ""
+	dp.Introspection = nil
+	dp.Message = sanitizeUTF8(dp.Message)
+	return true
+}
+
 // queuePendingResult stores a message for retry on the next connection.
 func (h *CommandHandler) queuePendingResult(msg *clankv1.AgentMessage) {
 	h.pendingMu.Lock()
@@ -178,7 +204,14 @@ func (h *CommandHandler) DrainPendingResults(stream grpcclient.ConnectStream) {
 
 	log.Printf("Draining %d pending deploy result(s) on new connection", len(results))
 	for i, msg := range results {
-		if err := stream.Send(msg); err != nil {
+		err := stream.Send(msg)
+		if err != nil && strings.Contains(err.Error(), "invalid UTF-8") && stripUnsendable(msg) {
+			// The deploy's outcome matters more than its logs. The marshal error
+			// may have ended this stream, in which case msg is re-queued below.
+			log.Printf("Pending deploy result has invalid UTF-8, resending without logs: %v", err)
+			err = stream.Send(msg)
+		}
+		if err != nil {
 			if strings.Contains(err.Error(), "invalid UTF-8") {
 				log.Printf("Dropping poison message with invalid UTF-8 (would never succeed): %v", err)
 				continue
@@ -195,46 +228,6 @@ func (h *CommandHandler) DrainPendingResults(stream grpcclient.ConnectStream) {
 			}
 		}
 	}
-}
-
-// deployGracePeriod is how long after a successful deploy the slug stays
-// protected from stale REMOVE commands sent by the control plane.
-const deployGracePeriod = 5 * time.Minute
-
-func (h *CommandHandler) markDeployActive(slug string) {
-	h.activeDeploysMu.Lock()
-	defer h.activeDeploysMu.Unlock()
-	if h.activeDeploys == nil {
-		h.activeDeploys = make(map[string]time.Time)
-	}
-	// Use a far-future expiry while deploying; replaced by real expiry on completion.
-	h.activeDeploys[slug] = time.Now().Add(1 * time.Hour)
-}
-
-func (h *CommandHandler) markDeployDone(slug string, success bool) {
-	h.activeDeploysMu.Lock()
-	defer h.activeDeploysMu.Unlock()
-	if success {
-		// Keep protected for grace period after successful deploy.
-		h.activeDeploys[slug] = time.Now().Add(deployGracePeriod)
-		log.Printf("Deploy guard for slug %s extended for %s", slug, deployGracePeriod)
-	} else {
-		delete(h.activeDeploys, slug)
-	}
-}
-
-func (h *CommandHandler) isDeployActive(slug string) bool {
-	h.activeDeploysMu.Lock()
-	defer h.activeDeploysMu.Unlock()
-	expiry, ok := h.activeDeploys[slug]
-	if !ok {
-		return false
-	}
-	if time.Now().After(expiry) {
-		delete(h.activeDeploys, slug)
-		return false
-	}
-	return true
 }
 
 func (h *CommandHandler) markDeploymentSeen(deployID string) {
@@ -390,6 +383,14 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 	slug := cmd.GetServiceSlug()
 	log.Printf("Handling deploy command for deployment %s (service: %s)", deployID, slug)
 
+	// Register before waiting for a build slot, so a REMOVE also cancels a
+	// queued deploy instead of letting it resurrect the service afterwards.
+	ctx, finish, err := h.serviceOps.beginDeploy(ctx, slug)
+	if err != nil {
+		return
+	}
+	defer finish()
+
 	// Acquire build slot (blocks if at capacity).
 	// Dedup check is AFTER semaphore acquisition — if ctx is cancelled
 	// while waiting (e.g. CF Tunnel stream cycle), the goroutine exits
@@ -401,6 +402,9 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 	case <-ctx.Done():
 		return
 	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	// Dedup: skip if we're already processing or recently processed this deployment.
 	if h.isDeploymentSeen(deployID) {
@@ -409,14 +413,6 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 	}
 	h.markDeploymentSeen(deployID)
 	defer h.clearDeploymentSeen(deployID)
-
-	// Guard: mark this slug as deploying so concurrent REMOVE commands
-	// don't kill the container while it's still starting up.
-	// On success, the guard extends for deployGracePeriod to absorb
-	// stale REMOVE waves from the control plane.
-	h.markDeployActive(slug)
-	deploySuccess := false
-	defer func() { h.markDeployDone(slug, deploySuccess) }()
 
 	// buildEffectivePort is set after the build phase if the auto-generated
 	// Dockerfile uses a different port than the command specified.
@@ -462,12 +458,7 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 		if result != nil {
 			// Attach startup logs (Phase A)
 			if result.StartupLogs != "" {
-				// Sanitize + truncate to 4KB for the proto message
-				logs := sanitizeUTF8(result.StartupLogs)
-				if len(logs) > 4096 {
-					logs = logs[:4096]
-				}
-				dp.StartupLogs = logs
+				dp.StartupLogs = truncateUTF8(result.StartupLogs, maxStartupLogBytes)
 			}
 
 			// Attach effective port (Phase D)
@@ -678,7 +669,6 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 	if err != nil {
 		sendTerminalProgress("failed", fmt.Sprintf("Deploy failed: %v", err), "", "", imageTag, gitSHA, deployResult, "")
 	} else {
-		deploySuccess = true
 		// Send a supplementary "active" message with introspection and digest.
 		// The deployer already sent "active" via onProgress, but without extras.
 		// The API ignores duplicate "active" transitions but stores attached data.
@@ -753,28 +743,6 @@ func (h *CommandHandler) HandleContainerCommand(ctx context.Context, stream grpc
 		// For simplicity, we use the container name from the command
 	}
 
-	// Guard: skip REMOVE for slugs with in-progress deploys to avoid
-	// killing a container that's still starting up.
-	if action == clankv1.ContainerCommand_REMOVE {
-		slug := cmd.GetServiceSlug()
-		if slug != "" && h.isDeployActive(slug) {
-			log.Printf("Skipping REMOVE for slug %s — deploy in progress", slug)
-			msg := &clankv1.AgentMessage{
-				Payload: &clankv1.AgentMessage_CommandResult{
-					CommandResult: &clankv1.CommandResult{
-						CommandId: commandID,
-						Success:   true,
-						Output:    fmt.Sprintf("Skipped: deploy in progress for %s", slug),
-					},
-				},
-			}
-			if err := stream.Send(msg); err != nil {
-				log.Printf("Failed to send command result: %v", err)
-			}
-			return
-		}
-	}
-
 	var execErr error
 	switch action {
 	case clankv1.ContainerCommand_STOP:
@@ -784,7 +752,7 @@ func (h *CommandHandler) HandleContainerCommand(ctx context.Context, stream grpc
 	case clankv1.ContainerCommand_RESTART:
 		execErr = h.docker.RestartContainer(ctx, containerName)
 	case clankv1.ContainerCommand_REMOVE:
-		execErr = h.removeServiceContainers(ctx, cmd)
+		execErr = h.removeService(ctx, cmd)
 	default:
 		execErr = fmt.Errorf("unknown action: %v", action)
 	}
@@ -891,6 +859,31 @@ func (h *CommandHandler) handleContainerExec(ctx context.Context, stream grpccli
 	sendResult(true, string(outBytes))
 }
 
+const (
+	// removeTimeout bounds a whole REMOVE command.
+	removeTimeout = 10 * time.Minute
+	// deployCancelTimeout bounds how long REMOVE waits for a cancelled deploy.
+	deployCancelTimeout = 90 * time.Second
+)
+
+// removeService handles an explicit REMOVE. The control plane only sends it for
+// deleted (or migrated-away) services, so it always wins: an in-flight deploy of
+// the service is cancelled, and later deploys wait until the removal is done.
+func (h *CommandHandler) removeService(ctx context.Context, cmd *clankv1.ContainerCommand) error {
+	// A recycled control-plane stream must not leave a removal half done.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
+	defer cancel()
+
+	if slug := cmd.GetServiceSlug(); slug != "" {
+		finish, err := h.serviceOps.beginRemoval(ctx, slug, deployCancelTimeout)
+		if err != nil {
+			return fmt.Errorf("waiting to remove %s: %w", slug, err)
+		}
+		defer finish()
+	}
+	return h.removeServiceContainers(ctx, cmd)
+}
+
 // removeServiceContainers stops and removes all containers for a service slug,
 // then cleans up build images.
 func (h *CommandHandler) removeServiceContainers(ctx context.Context, cmd *clankv1.ContainerCommand) error {
@@ -937,6 +930,7 @@ func (h *CommandHandler) removeServiceContainers(ctx context.Context, cmd *clank
 		log.Printf("Removing volume %s for service slug %s", volName, slug)
 		if err := h.docker.RemoveVolume(ctx, volName); err != nil {
 			log.Printf("Warning: failed to remove volume %s: %v", volName, err)
+			lastErr = fmt.Errorf("volume %s: %w", volName, err)
 		}
 	}
 
@@ -962,7 +956,7 @@ func (h *CommandHandler) removeServiceContainers(ctx context.Context, cmd *clank
 	}
 
 	if lastErr != nil {
-		return fmt.Errorf("some containers failed to remove: %w", lastErr)
+		return fmt.Errorf("some resources failed to remove: %w", lastErr)
 	}
 	if len(containers) == 0 {
 		log.Printf("No containers found for slug %s (already cleaned up)", slug)
@@ -1086,6 +1080,13 @@ func (h *CommandHandler) sendUpdateResult(stream grpcclient.ConnectStream, toVer
 	}
 }
 
+// infraContext returns a bounded context for reconfiguring Traefik or
+// cloudflared. It outlives the control-plane stream, which is often recycled
+// before an image pull finishes.
+func infraContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+}
+
 // HandleEndpoint processes an EndpointCommand (ensure/disable/doctor).
 func (h *CommandHandler) HandleEndpoint(ctx context.Context, stream grpcclient.ConnectStream, cmd *clankv1.EndpointCommand) {
 	cfg := endpoint.ProviderConfig{
@@ -1102,12 +1103,16 @@ func (h *CommandHandler) HandleEndpoint(ctx context.Context, stream grpcclient.C
 
 	// For public_direct, ensure Traefik has ACME before proceeding
 	if providerName == "public_direct" && cmd.GetAction() == clankv1.EndpointCommand_ENSURE {
-		if !h.docker.HasACME(ctx) {
+		if hasACME, err := h.docker.HasACME(ctx); err != nil {
+			log.Printf("Warning: could not check Traefik ACME configuration, leaving it as is: %v", err)
+		} else if !hasACME {
 			log.Printf("Upgrading Traefik to ACME for public_direct endpoint")
 			netInfo := sysinfo.CollectNetworkInfo()
-			if err := h.docker.ReconfigureTraefikACME(ctx, netInfo.TraefikBindIP()); err != nil {
+			acmeCtx, cancel := infraContext(ctx)
+			if err := h.docker.ReconfigureTraefikACME(acmeCtx, netInfo.TraefikBindIP()); err != nil {
 				log.Printf("Warning: ACME reconfiguration failed: %v", err)
 			}
+			cancel()
 		}
 	}
 
@@ -1235,7 +1240,9 @@ func (h *CommandHandler) HandleTunnelConfig(ctx context.Context, cfg *clankv1.Tu
 	}
 
 	// Start or restart cloudflared
-	if err := h.docker.EnsureCloudflared(ctx, token); err != nil {
+	infraCtx, cancel := infraContext(ctx)
+	defer cancel()
+	if err := h.docker.EnsureCloudflared(infraCtx, token); err != nil {
 		log.Printf("Error starting cloudflared: %v", err)
 	}
 }

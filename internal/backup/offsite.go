@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -206,9 +207,18 @@ func (m *maxBytesReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// partialDownloadDir returns the staging directory for an offsite download: a
+// hidden sibling of backupRoot, so the final rename stays on one filesystem and
+// retention (which only lists non-hidden directories) never counts it.
+func partialDownloadDir(backupRoot string) string {
+	return path.Join(path.Dir(backupRoot), "."+path.Base(backupRoot)+".partial")
+}
+
 // downloadOffsite fetches a .tar.gz backup archive via HTTP GET and extracts it into
-// /backups/<backupDir> in the clank-backups volume.
-func (e *Executor) downloadOffsite(ctx context.Context, cmd *clankv1.BackupCommand, backupDir, downloadURL string) error {
+// /backups/<backupDir> in the clank-backups volume. The archive is extracted into a
+// staging directory and renamed into place only once its gzip checksum is verified,
+// so a failed download never leaves files under the final name.
+func (e *Executor) downloadOffsite(ctx context.Context, cmd *clankv1.BackupCommand, backupDir, downloadURL string) (err error) {
 	if err := e.urlValidator(downloadURL); err != nil {
 		return fmt.Errorf("invalid download URL: %w", err)
 	}
@@ -248,12 +258,25 @@ func (e *Executor) downloadOffsite(ctx context.Context, cmd *clankv1.BackupComma
 	defer gzReader.Close()
 
 	backupRoot := path.Join("/backups", backupDir)
+	partialDir := partialDownloadDir(backupRoot)
+	defer func() {
+		if err == nil {
+			return
+		}
+		// The download context may be what just expired, so clean up without it.
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), helperCleanupTimeout)
+		defer cleanupCancel()
+		if _, rmErr := e.execInHelper(cleanupCtx, `rm -rf -- "$1"`, partialDir); rmErr != nil {
+			log.Printf("Failed to remove partial offsite download %s: %v", partialDir, rmErr)
+		}
+	}()
+
 	helperName := fmt.Sprintf("clank-restore-dl-%s", shortID(cmd.GetBackupId(), 8))
 
 	helperID, err := e.runAlpineHelper(downloadCtx, docker.RunOpts{
 		Name:       helperName,
 		Entrypoint: []string{"sh", "-c"},
-		Command:    []string{`mkdir -p -- "$1"`, "--", backupRoot},
+		Command:    []string{`rm -rf -- "$1" && mkdir -p -- "$1"`, "--", partialDir},
 		Volumes: []docker.VolumeMount{
 			{Name: backupVolumeName, MountPath: "/backups"},
 		},
@@ -271,7 +294,7 @@ func (e *Executor) downloadOffsite(ctx context.Context, cmd *clankv1.BackupComma
 		return fmt.Errorf("download helper exited with code %d", exitCode)
 	}
 
-	if err := e.docker.CopyToContainer(downloadCtx, helperID, backupRoot, gzReader); err != nil {
+	if err := e.docker.CopyToContainer(downloadCtx, helperID, partialDir, gzReader); err != nil {
 		return fmt.Errorf("extracting downloaded backup archive: %w", err)
 	}
 	// Drain any trailing gzip bytes to verify the gzip checksum and size limit.
@@ -280,6 +303,11 @@ func (e *Executor) downloadOffsite(ctx context.Context, cmd *clankv1.BackupComma
 	}
 	if err := gzReader.Close(); err != nil {
 		return fmt.Errorf("closing downloaded gzip stream: %w", err)
+	}
+
+	// backupRoot is only ever replaced here when it was missing or incomplete.
+	if _, err := e.execInHelper(downloadCtx, `rm -rf -- "$2" && mv -- "$1" "$2"`, partialDir, backupRoot); err != nil {
+		return fmt.Errorf("moving downloaded backup into place: %w", err)
 	}
 
 	return nil

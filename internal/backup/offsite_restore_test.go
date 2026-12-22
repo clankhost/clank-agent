@@ -519,7 +519,7 @@ func TestRestoreOffsiteDownloadFallback(t *testing.T) {
 		if gotMethod != http.MethodGet {
 			t.Fatalf("HTTP method = %q, want GET", gotMethod)
 		}
-		if len(dm.copyToPaths) != 1 || dm.copyToPaths[0] != "/backups/proj/db/bkp-offsite" {
+		if len(dm.copyToPaths) != 1 || dm.copyToPaths[0] != "/backups/proj/db/.bkp-offsite.partial" {
 			t.Fatalf("copyToPaths = %v", dm.copyToPaths)
 		}
 		if !bytes.Equal(dm.copyToData, tarPayload) {

@@ -34,10 +34,10 @@ func (e *Executor) executeRestore(ctx context.Context, cmd *clankv1.BackupComman
 	if !exists {
 		downloadURL := strings.TrimSpace(cmd.GetEnvVars()[envOffsiteDownloadURL])
 		if downloadURL == "" {
-			result.ErrorMessage = fmt.Sprintf("local backup directory /backups/%s not found and no offsite download URL provided", backupDir)
+			result.ErrorMessage = fmt.Sprintf("complete local backup /backups/%s not found (missing directory or metadata.json) and no offsite download URL provided", backupDir)
 			return result
 		}
-		log.Printf("Local backup %s missing; downloading from offsite storage (%s)", cmd.GetBackupId(), redactURL(downloadURL))
+		log.Printf("Local backup %s missing or incomplete; downloading from offsite storage (%s)", cmd.GetBackupId(), redactURL(downloadURL))
 		if err := e.downloadOffsite(ctx, cmd, backupDir, downloadURL); err != nil {
 			result.ErrorMessage = fmt.Sprintf("offsite backup download failed: %v", err)
 			return result
@@ -71,7 +71,9 @@ func (e *Executor) executeRestore(ctx context.Context, cmd *clankv1.BackupComman
 	return result
 }
 
-// backupDirExists checks whether /backups/<backupDir> exists and is non-empty in clank-backups.
+// backupDirExists reports whether /backups/<backupDir> holds a complete backup.
+// metadata.json is written last, so a directory without it is a partial or
+// failed backup and must not be restored.
 func (e *Executor) backupDirExists(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string) (bool, error) {
 	backupRoot := path.Join("/backups", backupDir)
 	helperName := fmt.Sprintf("clank-restore-check-%s", shortID(cmd.GetBackupId(), 8))
@@ -79,7 +81,7 @@ func (e *Executor) backupDirExists(ctx context.Context, cmd *clankv1.BackupComma
 	helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
 		Name:       helperName,
 		Entrypoint: []string{"sh", "-c"},
-		Command:    []string{`test -d "$1" && [ -n "$(ls -A -- "$1" 2>/dev/null)" ]`, "--", backupRoot},
+		Command:    []string{`[ -f "$1/metadata.json" ]`, "--", backupRoot},
 		Volumes: []docker.VolumeMount{
 			{Name: backupVolumeName, MountPath: "/backups", ReadOnly: true},
 		},

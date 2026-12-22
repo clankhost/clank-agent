@@ -257,8 +257,8 @@ func TestHasACME_VerifiesFlagsAndMount(t *testing.T) {
 					http.NotFound(w, r)
 				}
 			}))
-			if got := mgr.HasACME(context.Background()); got != tc.want {
-				t.Fatalf("HasACME() = %v, want %v", got, tc.want)
+			if got, err := mgr.HasACME(context.Background()); err != nil || got != tc.want {
+				t.Fatalf("HasACME() = %v, %v, want %v", got, err, tc.want)
 			}
 		})
 	}

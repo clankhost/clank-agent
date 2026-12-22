@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	dockertypes "github.com/docker/docker/api/types"
@@ -42,6 +44,11 @@ const (
 // Manager wraps the Docker Engine API.
 type Manager struct {
 	cli *client.Client
+
+	// Serialize reconfiguration of the shared singleton containers so
+	// concurrent handlers cannot collide on the container name.
+	traefikMu     sync.Mutex
+	cloudflaredMu sync.Mutex
 }
 
 // NewManager creates a Docker manager from the environment.
@@ -135,6 +142,30 @@ func (m *Manager) PullImage(ctx context.Context, img string, auth *RegistryAuth,
 	}
 
 	onLog(fmt.Sprintf("Image %s pulled", img))
+	return nil
+}
+
+// swapTimeout bounds replacing a singleton container once the old one is touched.
+const swapTimeout = 2 * time.Minute
+
+// swapContext returns a context for replacing a running container. It ignores
+// cancellation of ctx (e.g. a recycled control-plane stream) because stopping
+// halfway would leave the host without the container.
+func swapContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), swapTimeout)
+}
+
+// pullOrUseLocal pulls img, falling back to a local copy if the registry is
+// unavailable. After it returns nil a container can be created from img.
+func (m *Manager) pullOrUseLocal(ctx context.Context, img string) error {
+	pullErr := m.PullImage(ctx, img, nil, func(msg string) { log.Printf("  %s", msg) })
+	if pullErr == nil {
+		return nil
+	}
+	if exists, err := m.ImageExists(ctx, img); err != nil || !exists {
+		return pullErr
+	}
+	log.Printf("Warning: could not pull %s (%v), using local copy", img, pullErr)
 	return nil
 }
 
@@ -1231,9 +1262,13 @@ func (m *Manager) EnsureVolumeOwnership(ctx context.Context, imageName string, v
 	return nil
 }
 
-// RemoveVolume removes a named Docker volume by name.
+// RemoveVolume removes a named Docker volume by name. A volume that does not
+// exist counts as removed.
 func (m *Manager) RemoveVolume(ctx context.Context, name string) error {
-	return m.cli.VolumeRemove(ctx, name, false)
+	if err := m.cli.VolumeRemove(ctx, name, false); err != nil && !errdefs.IsNotFound(err) {
+		return err
+	}
+	return nil
 }
 
 // VolumeUsage holds the name and disk consumption of a single Docker volume.

@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
@@ -33,6 +34,7 @@ const (
 	backupVolumeName        = "clank-backups"
 	alpineHelperImage       = "alpine:3.20"
 	helperImagePullTimeout  = 2 * time.Minute
+	dbImagePullTimeout      = 10 * time.Minute // database images are hundreds of MB
 	helperCleanupTimeout    = 30 * time.Second
 	maxHelperLogBytes       = 1 << 20 // 1 MiB
 	envOffsiteUploadURL     = "__CLANK_OFFSITE_UPLOAD_URL"
@@ -91,14 +93,27 @@ type dockerManager interface {
 	CopyToContainer(context.Context, string, string, io.Reader) error
 }
 
+// helperImageCoordinator makes concurrent backups share one pull per image.
+// Locks are per image so a slow database pull never blocks alpine helpers.
 type helperImageCoordinator struct {
-	lock chan struct{}
+	mu    sync.Mutex
+	locks map[string]chan struct{}
 }
 
 func newHelperImageCoordinator() *helperImageCoordinator {
-	lock := make(chan struct{}, 1)
-	lock <- struct{}{}
-	return &helperImageCoordinator{lock: lock}
+	return &helperImageCoordinator{locks: map[string]chan struct{}{}}
+}
+
+func (c *helperImageCoordinator) lockFor(image string) chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lock, ok := c.locks[image]
+	if !ok {
+		lock = make(chan struct{}, 1)
+		lock <- struct{}{}
+		c.locks[image] = lock
+	}
+	return lock
 }
 
 var sharedHelperImageCoordinator = newHelperImageCoordinator()
@@ -129,21 +144,24 @@ func newExecutor(dm dockerManager, coordinator *helperImageCoordinator, timeout 
 	}
 }
 
-func (c *helperImageCoordinator) ensure(ctx context.Context, timeout time.Duration, dm dockerManager) error {
+// ensure pulls image unless it is already present locally. Docker's create API
+// never pulls, so every helper needs this before it can start.
+func (c *helperImageCoordinator) ensure(ctx context.Context, timeout time.Duration, dm dockerManager, image string) error {
 	ensureCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := ensureCtx.Err(); err != nil {
 		return fmt.Errorf("waiting for image check: %w", err)
 	}
 
+	lock := c.lockFor(image)
 	select {
 	case <-ensureCtx.Done():
 		return fmt.Errorf("waiting for image check: %w", ensureCtx.Err())
-	case <-c.lock:
+	case <-lock:
 	}
-	defer func() { c.lock <- struct{}{} }()
+	defer func() { lock <- struct{}{} }()
 
-	exists, err := dm.ImageExists(ensureCtx, alpineHelperImage)
+	exists, err := dm.ImageExists(ensureCtx, image)
 	if err != nil {
 		return fmt.Errorf("checking local image: %w", err)
 	}
@@ -151,24 +169,29 @@ func (c *helperImageCoordinator) ensure(ctx context.Context, timeout time.Durati
 		return nil
 	}
 
-	if err := dm.PullImage(ensureCtx, alpineHelperImage, nil, func(string) {}); err != nil {
+	if err := dm.PullImage(ensureCtx, image, nil, func(string) {}); err != nil {
 		return fmt.Errorf("pull failed: %w", err)
 	}
 	return nil
 }
 
 func (e *Executor) runAlpineHelper(ctx context.Context, opts docker.RunOpts) (string, error) {
-	if err := e.helperImage.ensure(ctx, e.helperImageTimeout, e.docker); err != nil {
-		return "", fmt.Errorf("ensuring backup helper image %s: %w", alpineHelperImage, err)
-	}
 	opts.Image = alpineHelperImage
 	return e.runHelper(ctx, opts)
 }
 
-// runHelper starts a one-shot helper container. Every backup/restore helper must
-// go through here: with the default unless-stopped policy Docker would re-run
-// the helper after it exits, truncating the dump it just wrote.
+// runHelper starts a one-shot helper container, pulling its image if needed.
+// Every backup/restore helper must go through here: with the default
+// unless-stopped policy Docker would re-run the helper after it exits,
+// truncating the dump it just wrote.
 func (e *Executor) runHelper(ctx context.Context, opts docker.RunOpts) (string, error) {
+	timeout := e.helperImageTimeout
+	if opts.Image != alpineHelperImage {
+		timeout = dbImagePullTimeout
+	}
+	if err := e.helperImage.ensure(ctx, timeout, e.docker, opts.Image); err != nil {
+		return "", fmt.Errorf("ensuring backup helper image %s: %w", opts.Image, err)
+	}
 	opts.RestartPolicy = container.RestartPolicyDisabled
 	return e.docker.RunContainer(ctx, opts)
 }
@@ -253,8 +276,12 @@ func (e *Executor) Execute(ctx context.Context, cmd *clankv1.BackupCommand) *cla
 		return result
 	}
 
-	// Write metadata
-	e.writeMetadata(ctx, cmd, backupDir, totalSize, allFiles)
+	// metadata.json marks the backup as complete. Restores ignore a directory
+	// without it, so a backup that could not write it must not report success.
+	if err := e.writeMetadata(ctx, cmd, backupDir, totalSize, allFiles); err != nil {
+		result.ErrorMessage = fmt.Sprintf("writing backup metadata failed: %v", err)
+		return result
+	}
 	allFiles = append(allFiles, "metadata.json")
 
 	// Best-effort offsite upload when presigned URL is provided
@@ -474,8 +501,9 @@ done`
 	return totalSize, files, nil
 }
 
-// writeMetadata writes a metadata.json file to the backup directory.
-func (e *Executor) writeMetadata(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string, size int64, files []string) {
+// writeMetadata atomically writes metadata.json to the backup directory. It is
+// the completion marker, so it must be written after every other backup file.
+func (e *Executor) writeMetadata(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string, size int64, files []string) error {
 	meta := map[string]interface{}{
 		"backup_id":     cmd.GetBackupId(),
 		"service_slug":  cmd.GetServiceSlug(),
@@ -488,8 +516,7 @@ func (e *Executor) writeMetadata(ctx context.Context, cmd *clankv1.BackupCommand
 	}
 	metaJSON, err := json.Marshal(meta)
 	if err != nil {
-		log.Printf("Failed to marshal backup metadata: %v", err)
-		return
+		return fmt.Errorf("marshaling metadata: %w", err)
 	}
 
 	backupRoot := path.Join("/backups", backupDir)
@@ -499,17 +526,24 @@ func (e *Executor) writeMetadata(ctx context.Context, cmd *clankv1.BackupCommand
 		Name:       helperName,
 		Env:        map[string]string{"CLANK_BACKUP_META": string(metaJSON)},
 		Entrypoint: []string{"sh", "-c"},
-		Command:    []string{`mkdir -p -- "$1" && printf '%s\n' "$CLANK_BACKUP_META" > "$1/metadata.json"`, "--", backupRoot},
+		Command:    []string{`mkdir -p -- "$1" && printf '%s\n' "$CLANK_BACKUP_META" > "$1/metadata.json.tmp" && mv -f -- "$1/metadata.json.tmp" "$1/metadata.json"`, "--", backupRoot},
 		Volumes: []docker.VolumeMount{
 			{Name: backupVolumeName, MountPath: "/backups"},
 		},
 	})
 	if err != nil {
-		log.Printf("Failed to write backup metadata: %v", err)
-		return
+		return fmt.Errorf("starting metadata helper: %w", err)
 	}
 	defer e.removeHelper(ctx, helperID)
-	_, _ = e.docker.WaitContainer(ctx, helperID)
+
+	exitCode, err := e.docker.WaitContainer(ctx, helperID)
+	if err != nil {
+		return fmt.Errorf("waiting for metadata helper: %w", err)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("metadata helper exited with code %d", exitCode)
+	}
+	return nil
 }
 
 // deleteBackup removes a backup directory from the backup volume.

@@ -179,10 +179,10 @@ func (o *orderingDocker) FindTraefikContainer(ctx context.Context) string {
 	return o.traefikID
 }
 
-func (o *orderingDocker) HasACME(ctx context.Context) bool {
+func (o *orderingDocker) HasACME(ctx context.Context) (bool, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.hasACME
+	return o.hasACME, nil
 }
 
 func (o *orderingDocker) ReconfigureTraefikACME(ctx context.Context, publicIP string) error {

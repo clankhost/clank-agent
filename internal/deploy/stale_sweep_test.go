@@ -64,7 +64,7 @@ func (f *fakeDeployDocker) FindContainerByName(ctx context.Context, name string)
 
 func (f *fakeDeployDocker) FindTraefikContainer(ctx context.Context) string { return "" }
 
-func (f *fakeDeployDocker) HasACME(ctx context.Context) bool { return true }
+func (f *fakeDeployDocker) HasACME(ctx context.Context) (bool, error) { return true, nil }
 
 func (f *fakeDeployDocker) ReconfigureTraefikACME(ctx context.Context, publicIP string) error {
 	return nil

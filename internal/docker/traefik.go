@@ -28,6 +28,7 @@ type TraefikStatus struct {
 	HasACMEChallenge bool
 	HasACMEStorage   bool
 	HasACMEMount     bool
+	Networks         []string
 }
 
 // HasACMEConfig reports whether clank-traefik is running with both Let's Encrypt
@@ -129,6 +130,11 @@ func (m *Manager) InspectTraefikConfig(ctx context.Context) (*TraefikStatus, err
 			break
 		}
 	}
+	if inspect.NetworkSettings != nil {
+		for netName := range inspect.NetworkSettings.Networks {
+			status.Networks = append(status.Networks, netName)
+		}
+	}
 
 	return status, nil
 }
@@ -140,49 +146,65 @@ func (m *Manager) InspectTraefikConfig(ctx context.Context) (*TraefikStatus, err
 // publicIP binds Traefik to a specific IP (avoids conflicts with Tailscale on 0.0.0.0).
 // Pass "" to bind to all interfaces (default behavior).
 func (m *Manager) EnsureTraefik(ctx context.Context, publicIP string) error {
+	return m.ReconfigureTraefikACME(ctx, publicIP)
+}
+
+// ReconfigureTraefikACME starts Traefik with Let's Encrypt ACME support, replacing
+// an existing container that lacks it. A correctly configured Traefik is left
+// alone. Preserves all attached project networks.
+//
+// Everything that can fail without touching the running proxy (inspection, image
+// pull, network) happens first: any error there leaves the old container serving.
+func (m *Manager) ReconfigureTraefikACME(ctx context.Context, publicIP string) error {
+	m.traefikMu.Lock()
+	defer m.traefikMu.Unlock()
+
+	// Checked under the lock: a concurrent caller may have just fixed it.
 	status, err := m.InspectTraefikConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("checking for traefik: %w", err)
 	}
-	if status.ContainerID != "" {
-		if status.HasACMEConfig() {
-			log.Println("Traefik already running with ACME")
-			return nil
-		}
-		log.Printf("Existing Traefik (%s) is missing ACME configuration or not running (running=%v challenge=%v storage=%v mount=%v) — reconfiguring...",
-			status.ContainerID[:min(12, len(status.ContainerID))],
-			status.Running, status.HasACMEChallenge, status.HasACMEStorage, status.HasACMEMount)
-		return m.ReconfigureTraefikACME(ctx, publicIP)
+	if status.HasACMEConfig() {
+		log.Println("Traefik already running with ACME")
+		return nil
 	}
 
-	// Ensure the services network exists
+	log.Println("Preparing Traefik with ACME (Let's Encrypt)...")
+	if err := m.pullOrUseLocal(ctx, traefikImage); err != nil {
+		return fmt.Errorf("pulling traefik image: %w", err)
+	}
 	if err := m.EnsureNetwork(ctx, servicesNetwork); err != nil {
 		return fmt.Errorf("ensuring services network: %w", err)
 	}
 
-	log.Println("Starting Traefik with ACME (Let's Encrypt)...")
+	swapCtx, cancel := swapContext(ctx)
+	defer cancel()
 
-	// Pull traefik image
-	if err := m.PullImage(ctx, traefikImage, nil, func(msg string) {
-		log.Printf("  %s", msg)
-	}); err != nil {
-		return fmt.Errorf("pulling traefik image: %w", err)
+	if status.ContainerID != "" {
+		log.Printf("Replacing Traefik (%s): missing ACME configuration or not running (running=%v challenge=%v storage=%v mount=%v)",
+			status.ContainerID[:min(12, len(status.ContainerID))],
+			status.Running, status.HasACMEChallenge, status.HasACMEStorage, status.HasACMEMount)
+		if err := m.StopAndRemove(swapCtx, status.ContainerID); err != nil {
+			// It may already be stopped; an outdated proxy beats none.
+			_ = m.cli.ContainerStart(swapCtx, status.ContainerID, container.StartOptions{})
+			return fmt.Errorf("stopping traefik: %w", err)
+		}
 	}
 
 	config, hostConfig, networkConfig := traefikContainerConfig(publicIP)
 
-	resp, err := m.cli.ContainerCreate(ctx, config, hostConfig, networkConfig, nil, traefikContainerName)
+	resp, err := m.cli.ContainerCreate(swapCtx, config, hostConfig, networkConfig, nil, traefikContainerName)
 	if err != nil {
 		return fmt.Errorf("creating traefik container: %w", err)
 	}
 
-	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = m.cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+	if err := m.cli.ContainerStart(swapCtx, resp.ID, container.StartOptions{}); err != nil {
+		_ = m.cli.ContainerRemove(swapCtx, resp.ID, container.RemoveOptions{Force: true})
 		return fmt.Errorf("starting traefik container: %w", err)
 	}
 
 	// Verify port bindings took effect (Docker can silently skip bindings on conflict)
-	inspect, inspErr := m.cli.ContainerInspect(ctx, resp.ID)
+	inspect, inspErr := m.cli.ContainerInspect(swapCtx, resp.ID)
 	if inspErr == nil && inspect.NetworkSettings != nil {
 		bound := 0
 		for _, bindings := range inspect.NetworkSettings.Ports {
@@ -196,83 +218,13 @@ func (m *Manager) EnsureTraefik(ctx context.Context, publicIP string) error {
 	}
 
 	log.Printf("Traefik with ACME started (container %s)", resp.ID[:min(12, len(resp.ID))])
-	return nil
-}
-
-// ReconfigureTraefikACME stops and recreates Traefik with Let's Encrypt ACME
-// support enabled. Preserves all attached project networks.
-// Uses HTTP-01 challenge on the existing :80 entrypoint.
-func (m *Manager) ReconfigureTraefikACME(ctx context.Context, publicIP string) error {
-	// Inspect existing Traefik (by exact name first, then label) to preserve its network memberships
-	var extraNetworks []string
-	id, _, err := m.FindContainerByName(ctx, traefikContainerName)
-	if err != nil {
-		return fmt.Errorf("checking for traefik by name: %w", err)
-	}
-	if id == "" {
-		id, _, err = m.FindContainerByLabel(ctx, "clank.traefik", "true")
-		if err != nil {
-			return fmt.Errorf("checking for traefik: %w", err)
-		}
-	}
-	if id != "" {
-		inspect, inspErr := m.cli.ContainerInspect(ctx, id)
-		if inspErr == nil && inspect.NetworkSettings != nil {
-			for netName := range inspect.NetworkSettings.Networks {
-				if netName != servicesNetwork {
-					extraNetworks = append(extraNetworks, netName)
-				}
-			}
-		}
-		log.Println("Stopping Traefik for ACME reconfiguration...")
-		if err := m.StopAndRemove(ctx, id); err != nil {
-			return fmt.Errorf("stopping traefik: %w", err)
-		}
-	}
-
-	if err := m.EnsureNetwork(ctx, servicesNetwork); err != nil {
-		return fmt.Errorf("ensuring services network: %w", err)
-	}
-
-	log.Println("Starting Traefik with ACME (Let's Encrypt)...")
-
-	if err := m.PullImage(ctx, traefikImage, nil, func(msg string) {
-		log.Printf("  %s", msg)
-	}); err != nil {
-		return fmt.Errorf("pulling traefik image: %w", err)
-	}
-
-	config, hostConfig, networkConfig := traefikContainerConfig(publicIP)
-
-	resp, err := m.cli.ContainerCreate(ctx, config, hostConfig, networkConfig, nil, traefikContainerName)
-	if err != nil {
-		return fmt.Errorf("creating traefik container (ACME): %w", err)
-	}
-
-	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = m.cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
-		return fmt.Errorf("starting traefik container (ACME): %w", err)
-	}
-
-	// Verify port bindings took effect
-	inspect, inspErr := m.cli.ContainerInspect(ctx, resp.ID)
-	if inspErr == nil && inspect.NetworkSettings != nil {
-		bound := 0
-		for _, bindings := range inspect.NetworkSettings.Ports {
-			bound += len(bindings)
-		}
-		if bound == 0 {
-			log.Printf("Warning: Traefik ACME started but has no port bindings — another process may hold ports 80/443")
-		} else {
-			log.Printf("Traefik ACME port bindings OK (%d bindings)", bound)
-		}
-	}
-
-	log.Printf("Traefik with ACME started (container %s)", resp.ID[:min(12, len(resp.ID))])
 
 	// Reconnect to project networks the old Traefik was on (e.g. clank-project-*)
-	for _, netName := range extraNetworks {
-		if err := m.ConnectToNetworkIfNeeded(ctx, resp.ID, netName); err != nil {
+	for _, netName := range status.Networks {
+		if netName == servicesNetwork {
+			continue
+		}
+		if err := m.ConnectToNetworkIfNeeded(swapCtx, resp.ID, netName); err != nil {
 			log.Printf("Warning: failed to reconnect Traefik to network %s: %v", netName, err)
 		} else {
 			log.Printf("Reconnected Traefik to network %s", netName)
@@ -305,9 +257,13 @@ func traefikPortBindings(bindIP string) nat.PortMap {
 	}
 }
 
-// HasACME checks if the running Traefik instance has both ACME resolver flags
-// and the /acme volume mount configured.
-func (m *Manager) HasACME(ctx context.Context) bool {
+// HasACME reports whether the running Traefik instance has both ACME resolver
+// flags and the /acme volume mount configured. An error means the state is
+// unknown, which callers must not treat as "needs reconfiguring".
+func (m *Manager) HasACME(ctx context.Context) (bool, error) {
 	status, err := m.InspectTraefikConfig(ctx)
-	return err == nil && status != nil && status.HasACMEConfig()
+	if err != nil {
+		return false, err
+	}
+	return status.HasACMEConfig(), nil
 }

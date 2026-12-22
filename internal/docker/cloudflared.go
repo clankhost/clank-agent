@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
@@ -14,18 +15,55 @@ const (
 	cloudflaredImage         = "cloudflare/cloudflared:latest"
 )
 
-// EnsureCloudflared ensures a cloudflared tunnel container is running.
-// If one is already running, it is stopped and recreated (token may have changed).
+func cloudflaredCmd(tunnelToken string) []string {
+	return []string{"tunnel", "run", "--token", tunnelToken}
+}
+
+// EnsureCloudflared ensures a cloudflared tunnel container is running with
+// tunnelToken. A running tunnel is replaced only when its token changed or a
+// newer image was pulled, and only once the replacement image is available
+// locally, so a registry outage never takes a working tunnel down.
 func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) error {
 	if tunnelToken == "" {
 		return fmt.Errorf("tunnel token is empty")
 	}
 
-	// Check if clank-cloudflared is already running
+	m.cloudflaredMu.Lock()
+	defer m.cloudflaredMu.Unlock()
+
+	// Everything up to the swap leaves an existing tunnel untouched on error.
 	id, _, err := m.FindContainerByLabel(ctx, "clank.cloudflared", "true")
 	if err != nil {
 		return fmt.Errorf("checking for cloudflared: %w", err)
 	}
+	sameToken, runningImage := false, ""
+	if id != "" {
+		inspect, err := m.cli.ContainerInspect(ctx, id)
+		if err != nil {
+			return fmt.Errorf("inspecting cloudflared: %w", err)
+		}
+		runningImage = inspect.Image
+		sameToken = inspect.Config != nil && slices.Equal(inspect.Config.Cmd, cloudflaredCmd(tunnelToken))
+	}
+
+	if err := m.pullOrUseLocal(ctx, cloudflaredImage); err != nil {
+		if sameToken {
+			log.Printf("Warning: could not refresh cloudflared image (%v), keeping the running tunnel", err)
+			return nil
+		}
+		return fmt.Errorf("pulling cloudflared image: %w", err)
+	}
+	if sameToken {
+		latest, _, err := m.cli.ImageInspectWithRaw(ctx, cloudflaredImage)
+		if err != nil || latest.ID == runningImage {
+			log.Println("Cloudflared already running with the current token and image")
+			return nil
+		}
+	}
+
+	ctx, cancel := swapContext(ctx)
+	defer cancel()
+
 	if id != "" {
 		log.Println("Stopping existing cloudflared container...")
 		if err := m.StopAndRemove(ctx, id); err != nil {
@@ -39,16 +77,9 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 
 	log.Println("Starting cloudflared...")
 
-	// Pull image
-	if err := m.PullImage(ctx, cloudflaredImage, nil, func(msg string) {
-		log.Printf("  %s", msg)
-	}); err != nil {
-		return fmt.Errorf("pulling cloudflared image: %w", err)
-	}
-
 	config := &container.Config{
 		Image: cloudflaredImage,
-		Cmd:   []string{"tunnel", "run", "--token", tunnelToken},
+		Cmd:   cloudflaredCmd(tunnelToken),
 		Labels: map[string]string{
 			"clank.cloudflared": "true",
 			"clank.managed":    "true",
@@ -70,7 +101,7 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 		return fmt.Errorf("starting cloudflared container: %w", err)
 	}
 
-	log.Printf("Cloudflared started (container %s)", resp.ID[:12])
+	log.Printf("Cloudflared started (container %s)", resp.ID[:min(12, len(resp.ID))])
 	return nil
 }
 
@@ -91,21 +122,22 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 		log.Printf("Cloudflared %s already running", name)
 		return nil
 	}
+	if err := m.pullOrUseLocal(ctx, cloudflaredImage); err != nil {
+		return fmt.Errorf("pulling cloudflared image: %w", err)
+	}
+
+	ctx, cancel := swapContext(ctx)
+	defer cancel()
+
 	// Force-remove any orphan container with this name but without the label
 	_ = m.cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true})
 	time.Sleep(500 * time.Millisecond)
 
 	log.Printf("Starting cloudflared %s...", name)
 
-	if err := m.PullImage(ctx, cloudflaredImage, nil, func(msg string) {
-		log.Printf("  %s", msg)
-	}); err != nil {
-		return fmt.Errorf("pulling cloudflared image: %w", err)
-	}
-
 	config := &container.Config{
 		Image: cloudflaredImage,
-		Cmd:   []string{"tunnel", "run", "--token", tunnelToken},
+		Cmd:   cloudflaredCmd(tunnelToken),
 		Labels: map[string]string{
 			"clank.cftunnel.name":     name,
 			"clank.cftunnel.endpoint": "true",
@@ -128,6 +160,6 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 		return fmt.Errorf("starting cloudflared %s: %w", name, err)
 	}
 
-	log.Printf("Cloudflared %s started (container %s)", name, resp.ID[:12])
+	log.Printf("Cloudflared %s started (container %s)", name, resp.ID[:min(12, len(resp.ID))])
 	return nil
 }

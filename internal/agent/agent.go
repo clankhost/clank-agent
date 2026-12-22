@@ -33,6 +33,15 @@ const (
 
 const streamReconnectWait = 5 * time.Second
 
+// updateGraceWindow is how long a freshly updated binary has to establish a
+// healthy control-plane connection. Long enough to ride out a control-plane
+// deploy and a slow Traefik pull at startup.
+const updateGraceWindow = 10 * time.Minute
+
+// updateHealthyAfter is how long a stream must stay open to count as healthy.
+// Variable so tests need not wait.
+var updateHealthyAfter = heartbeatInterval
+
 // Agent manages the lifecycle of the gRPC connection and heartbeat loop.
 type Agent struct {
 	rootCtx      context.Context
@@ -49,6 +58,7 @@ type Agent struct {
 	logCollector *logs.Collector
 	metCollector *metrics.Collector
 	streams      streamRouter
+	updateGuard  *selfupdate.Guard // nil unless a self-update awaits confirmation
 }
 
 // New creates a new Agent from the given config.
@@ -102,9 +112,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.rootCtx = ctx
 	defer a.handler.CloseAllPTY()
 
-	// Post-update self-check: verify the new binary can connect.
-	// If this fails repeatedly, roll back to the previous binary.
-	a.checkPendingUpdate(ctx)
+	// After a self-update, roll back unless a control-plane connection proves
+	// healthy within the grace window. Started first so that a hang in the
+	// setup below is covered too.
+	if a.updateGuard != nil {
+		go a.updateGuard.Watch(ctx, updateGraceWindow, func() { os.Exit(1) })
+	}
 
 	// Ensure Traefik is running on this host (bind to LAN IP to avoid Tailscale port conflicts)
 	netInfo := sysinfo.CollectNetworkInfo()
@@ -293,6 +306,10 @@ func (a *Agent) connectAndStream(ctx context.Context, quiet bool) error {
 		errCh <- grpcclient.ReceiveCommands(streamCtx, a.streams.routed(stream), handlers)
 	}()
 
+	if a.updateGuard != nil {
+		go a.confirmUpdateWhenHealthy(streamCtx)
+	}
+
 	// Start log and metrics streamers (per-connection, cancelled on disconnect)
 	go a.runLogStreamer(streamCtx, conn)
 	go a.runMetricStreamer(streamCtx, conn)
@@ -424,86 +441,23 @@ func (a *Agent) sendHeartbeats(ctx context.Context, stream grpcclient.ConnectStr
 	}
 }
 
-// checkPendingUpdate handles post-update verification after a binary replacement.
-// If an update-state.json file exists with status "pending", the agent verifies
-// connectivity to the control plane. After 3 failed attempts, it rolls back
-// to the previous binary and exits (systemd restarts with the old version).
-func (a *Agent) checkPendingUpdate(ctx context.Context) {
-	// State and backups live next to the binary (always writable under
-	// systemd sandbox), not in cfgDir which may be read-only.
-	binDir := selfupdate.BinDir()
-	state := selfupdate.LoadState(binDir)
-	if state == nil || state.Status != "pending" {
-		return
-	}
+// SetUpdateGuard hands the agent the pending self-update to confirm or roll back.
+func (a *Agent) SetUpdateGuard(g *selfupdate.Guard) { a.updateGuard = g }
 
-	state.Attempts++
-	log.Printf("[update] Post-update check (attempt %d/3): verifying connectivity...", state.Attempts)
-
-	if state.Attempts > 3 {
-		log.Printf("[update] Too many failed startup attempts — rolling back")
-		if err := selfupdate.Rollback(); err != nil {
-			log.Printf("[update] Rollback failed: %v", err)
+// confirmUpdateWhenHealthy confirms a pending self-update once the control-plane
+// stream behind ctx has stayed open for updateHealthyAfter. An open stream alone
+// proves nothing: a rejected agent only finds out when its first receive fails,
+// which ends the connection and cancels ctx. The real stream is used rather than
+// a probe because the control plane sends queued commands once, to the first
+// stream that connects.
+func (a *Agent) confirmUpdateWhenHealthy(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(updateHealthyAfter):
+		if ctx.Err() == nil {
+			a.updateGuard.Confirm()
 		}
-		selfupdate.ClearState(binDir)
-		log.Printf("[update] Exiting for systemd restart with previous binary")
-		os.Exit(1)
 	}
-
-	// Save incremented attempt count before connectivity test
-	selfupdate.SaveState(binDir, state)
-
-	// Verify we can reach the control plane
-	if a.verifyConnectivity(ctx) {
-		log.Printf("[update] Connectivity verified — update from %s to %s confirmed", state.FromVersion, state.ToVersion)
-		selfupdate.ClearState(binDir)
-		selfupdate.CleanupBackup()
-	} else {
-		log.Printf("[update] Connectivity check failed (attempt %d/3)", state.Attempts)
-		// Don't rollback yet — let next restart increment attempts
-	}
-}
-
-// verifyConnectivity attempts to dial the gRPC endpoint and open a stream
-// within a 30-second timeout. Returns true if successful.
-func (a *Agent) verifyConnectivity(ctx context.Context) bool {
-	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	var conn *grpc.ClientConn
-	var err error
-
-	cfg := a.credentialSnapshot()
-	if cfg.AuthMode == "token" {
-		conn, err = grpcclient.DialTunnelWithAuth(cfg.GRPCEndpoint, cfg.AuthToken)
-	} else {
-		tlsCreds, credErr := a.certStore.TransportCredentials()
-		if credErr != nil {
-			log.Printf("[update] Failed to load TLS credentials: %v", credErr)
-			return false
-		}
-		conn, err = grpcclient.Dial(cfg.GRPCEndpoint, tlsCreds)
-	}
-	if err != nil {
-		log.Printf("[update] Failed to dial control plane: %v", err)
-		return false
-	}
-	defer conn.Close()
-
-	stream, err := grpcclient.OpenConnectStream(verifyCtx, conn)
-	if err != nil {
-		log.Printf("[update] Failed to open stream: %v", err)
-		return false
-	}
-
-	// Send a single heartbeat to confirm the stream works
-	info, containers := a.collectInfo()
-	if err := grpcclient.SendHeartbeat(stream, info, containers); err != nil {
-		log.Printf("[update] Failed to send heartbeat: %v", err)
-		return false
-	}
-
-	return true
 }
 
 func (a *Agent) collectInfo() (*sysinfo.Info, []sysinfo.ContainerStatus) {

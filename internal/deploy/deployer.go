@@ -145,7 +145,7 @@ type DockerClient interface {
 	FindAllContainersByLabel(ctx context.Context, key, value string) ([]docker.ContainerRef, error)
 	FindContainerByName(ctx context.Context, name string) (string, string, error)
 	FindTraefikContainer(ctx context.Context) string
-	HasACME(ctx context.Context) bool
+	HasACME(ctx context.Context) (bool, error)
 	ReconfigureTraefikACME(ctx context.Context, publicIP string) error
 	ConnectToNetworkIfNeeded(ctx context.Context, containerID, networkName string) error
 	PullImage(ctx context.Context, img string, auth *docker.RegistryAuth, onLog func(string)) error
@@ -360,7 +360,14 @@ func needsTraefikACME(endpoints []EndpointInfo) bool {
 // EnsureTraefikACME ensures clank-traefik is running with Let's Encrypt ACME
 // flags and /acme mount, reconfiguring it if missing.
 func (d *Deployer) EnsureTraefikACME(ctx context.Context) error {
-	if d.docker == nil || d.docker.HasACME(ctx) {
+	if d.docker == nil {
+		return nil
+	}
+	hasACME, err := d.docker.HasACME(ctx)
+	if err != nil {
+		return fmt.Errorf("checking traefik ACME configuration: %w", err)
+	}
+	if hasACME {
 		return nil
 	}
 	log.Printf("Traefik is missing ACME configuration — reconfiguring...")
@@ -540,7 +547,8 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	// container with the same slug is never touched.
 	// Blue-green: keep old containers running until new passes health checks.
 	// Multi-replica deploys always keep old containers running until all new replicas are healthy.
-	// Recreate: stop & remove ALL old containers immediately (databases, volumes, no health path).
+	// Recreate: stop & remove ALL old containers right before starting the new one
+	// (databases, volumes, no health path).
 	allSlugContainers, err := d.docker.FindAllContainersByLabel(ctx, "clank.service_slug", opts.ServiceSlug)
 	if err != nil {
 		log.Printf("Warning: could not search for old containers: %v", err)
@@ -554,20 +562,9 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 
 	useBlueGreen := (replicas > 1 || shouldBlueGreen(opts)) && len(oldContainers) > 0
 
-	if len(oldContainers) > 0 && !useBlueGreen {
-		// Recreate strategy: stop and remove ALL existing containers before starting new
-		removed := 0
-		for _, old := range oldContainers {
-			log.Printf("Stopping old container %s (%s) [recreate]", old.Name, shortID(old.ID, 12))
-			if err := d.docker.StopAndRemove(ctx, old.ID); err != nil {
-				log.Printf("Warning: failed to remove old container %s: %v", old.Name, err)
-			} else {
-				removed++
-			}
-		}
-		log.Printf("Cleaned up %d stale container(s) for service %s before recreate", removed, opts.ServiceSlug)
-		oldContainers = nil // Already cleaned up
-	}
+	// Recreate deploys leave the old containers alone until everything that can
+	// fail (pull, inspect, companions, volume prep) is done; see below.
+	recreate := len(oldContainers) > 0 && !useBlueGreen
 	if useBlueGreen {
 		log.Printf("Blue-green deploy: %d existing container(s) stay up until new passes health checks", len(oldContainers))
 		onProgress("deploying", "Starting new container (current version remains active)", "", "")
@@ -594,6 +591,10 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	// === Phase A: Image introspection (best-effort) ===
 	imageMeta, err := d.docker.InspectImage(ctx, opts.ImageTag)
 	if err != nil {
+		if recreate {
+			// The image may not exist locally; don't trade a running service for it.
+			return result, fmt.Errorf("inspecting image %s (current version left running): %w", opts.ImageTag, err)
+		}
 		log.Printf("Warning: image introspection failed: %v", err)
 	} else {
 		result.ImageMeta = imageMeta
@@ -665,7 +666,8 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	// Fast path: if a container with this exact name already exists and is
 	// running, this is a retry for the same deployment (stream broke before
 	// progress was delivered). Ensure Traefik is wired up and report success.
-	if existingID, _, findErr := d.docker.FindContainerByName(ctx, containerName); findErr == nil && existingID != "" {
+	// Recreate deploys always replace the container instead.
+	if existingID, _, findErr := d.docker.FindContainerByName(ctx, containerName); !recreate && findErr == nil && existingID != "" {
 		ci, inspErr := d.docker.InspectContainer(ctx, existingID)
 		if inspErr == nil && ci != nil && ci.State == "running" {
 			log.Printf("Container %s already running (id: %s) — reporting active immediately", containerName, shortID(existingID, 12))
@@ -773,6 +775,22 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			useBlueGreen,
 			onProgress,
 		)
+	}
+
+	if recreate {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		removed := 0
+		for _, old := range oldContainers {
+			log.Printf("Stopping old container %s (%s) [recreate]", old.Name, shortID(old.ID, 12))
+			if err := d.docker.StopAndRemove(ctx, old.ID); err != nil {
+				log.Printf("Warning: failed to remove old container %s: %v", old.Name, err)
+			} else {
+				removed++
+			}
+		}
+		log.Printf("Cleaned up %d stale container(s) for service %s before recreate", removed, opts.ServiceSlug)
 	}
 
 	// Start container on the project network (isolated) with slug alias for DNS

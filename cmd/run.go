@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	agentpkg "github.com/clankhost/clank-agent/internal/agent"
+	"github.com/clankhost/clank-agent/internal/selfupdate"
 	"github.com/spf13/cobra"
 )
 
@@ -18,6 +19,13 @@ var runCmd = &cobra.Command{
 }
 
 func runAgent(cmd *cobra.Command, args []string) error {
+	// Must come first: a freshly updated binary that crashes anywhere below is
+	// restarted by the service manager and has to count as a failed attempt.
+	updateGuard, err := selfupdate.BeginStartup(Version)
+	if err != nil {
+		return err
+	}
+
 	configDir := agentpkg.DefaultConfigDir()
 	if cfgFile != "" {
 		configDir = cfgFile
@@ -44,6 +52,8 @@ func runAgent(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("initializing agent: %w", err)
 	}
+
+	a.SetUpdateGuard(updateGuard)
 
 	fmt.Printf("Agent started (server: %s, endpoint: %s)\n", cfg.ServerID, cfg.GRPCEndpoint)
 	return a.Run(ctx)
