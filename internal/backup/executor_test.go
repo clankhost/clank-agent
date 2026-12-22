@@ -47,6 +47,7 @@ type fakeDockerManager struct {
 	logStdout      string
 	logStderr      string
 
+	removed        map[string]bool
 	waitFn         func(containerID string, opts docker.RunOpts) (int64, error)
 	copyFromData   []byte
 	copyFromErr    error
@@ -120,7 +121,16 @@ func (f *fakeDockerManager) RunContainer(ctx context.Context, opts docker.RunOpt
 	return fmt.Sprintf("container-%d", len(f.runOpts)), nil
 }
 
-func (f *fakeDockerManager) StopAndRemove(context.Context, string) error {
+func (f *fakeDockerManager) StopAndRemove(ctx context.Context, containerID string) error {
+	if err := ctx.Err(); err != nil {
+		return err // the real client cannot reach Docker on a dead context
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.removed == nil {
+		f.removed = map[string]bool{}
+	}
+	f.removed[containerID] = true
 	return nil
 }
 
@@ -167,7 +177,7 @@ func (f *fakeDockerManager) CopyToContainer(_ context.Context, _ string, dstPath
 	return f.copyToErr
 }
 
-func (f *fakeDockerManager) ContainerLogs(context.Context, string, bool, string) (io.ReadCloser, error) {
+func (f *fakeDockerManager) ContainerOutput(context.Context, string) (io.ReadCloser, error) {
 	f.mu.Lock()
 	stdout := f.logStdout
 	stderr := f.logStderr

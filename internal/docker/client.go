@@ -340,13 +340,18 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 		})
 	}
 
+	restartPolicy := opts.RestartPolicy
+	if restartPolicy == "" {
+		restartPolicy = container.RestartPolicyUnlessStopped
+	}
+
 	// Security: drop ALL, then add back the Docker-default capabilities minus
 	// the truly dangerous ones (NET_RAW, SYS_CHROOT, AUDIT_WRITE, SETPCAP,
 	// SETFCAP, MKNOD).  This lets most images (wordpress, postgres, etc.)
 	// work while still being significantly more restrictive than defaults.
 	hostConfig := &container.HostConfig{
 		Resources:     resources,
-		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+		RestartPolicy: container.RestartPolicy{Name: restartPolicy},
 		Mounts:        mounts,
 		CapDrop:       []string{"ALL"},
 		CapAdd: []string{
@@ -692,6 +697,17 @@ func (m *Manager) ContainerLogs(ctx context.Context, containerID string, follow 
 		Follow:     follow,
 		Tail:       tail,
 		Timestamps: true,
+	})
+}
+
+// ContainerOutput returns everything a container has written so far as a
+// multiplexed ReadCloser. Unlike ContainerLogs, lines carry no Docker timestamp
+// prefix, so the output is safe to parse.
+func (m *Manager) ContainerOutput(ctx context.Context, containerID string) (io.ReadCloser, error) {
+	return m.cli.ContainerLogs(ctx, containerID, container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Tail:       "all",
 	})
 }
 

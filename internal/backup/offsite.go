@@ -107,7 +107,7 @@ func (e *Executor) uploadOffsite(ctx context.Context, cmd *clankv1.BackupCommand
 	if err != nil {
 		return fmt.Errorf("starting offsite archive helper: %w", err)
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 
 	exitCode, err := e.docker.WaitContainer(uploadCtx, helperID)
 	if err != nil {
@@ -261,7 +261,7 @@ func (e *Executor) downloadOffsite(ctx context.Context, cmd *clankv1.BackupComma
 	if err != nil {
 		return fmt.Errorf("starting offsite download helper: %w", err)
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 
 	exitCode, err := e.docker.WaitContainer(downloadCtx, helperID)
 	if err != nil {

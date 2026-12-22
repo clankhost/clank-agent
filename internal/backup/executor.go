@@ -19,11 +19,13 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
 	"github.com/clankhost/clank-agent/internal/docker"
+	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/pkg/stdcopy"
 )
 
@@ -31,6 +33,7 @@ const (
 	backupVolumeName        = "clank-backups"
 	alpineHelperImage       = "alpine:3.20"
 	helperImagePullTimeout  = 2 * time.Minute
+	helperCleanupTimeout    = 30 * time.Second
 	maxHelperLogBytes       = 1 << 20 // 1 MiB
 	envOffsiteUploadURL     = "__CLANK_OFFSITE_UPLOAD_URL"
 	envOffsiteDownloadURL   = "__CLANK_OFFSITE_DOWNLOAD_URL"
@@ -83,7 +86,7 @@ type dockerManager interface {
 	RunContainer(context.Context, docker.RunOpts) (string, error)
 	StopAndRemove(context.Context, string) error
 	WaitContainer(context.Context, string) (int64, error)
-	ContainerLogs(context.Context, string, bool, string) (io.ReadCloser, error)
+	ContainerOutput(context.Context, string) (io.ReadCloser, error)
 	CopyFromContainer(context.Context, string, string) (io.ReadCloser, error)
 	CopyToContainer(context.Context, string, string, io.Reader) error
 }
@@ -159,7 +162,23 @@ func (e *Executor) runAlpineHelper(ctx context.Context, opts docker.RunOpts) (st
 		return "", fmt.Errorf("ensuring backup helper image %s: %w", alpineHelperImage, err)
 	}
 	opts.Image = alpineHelperImage
+	return e.runHelper(ctx, opts)
+}
+
+// runHelper starts a one-shot helper container. Every backup/restore helper must
+// go through here: with the default unless-stopped policy Docker would re-run
+// the helper after it exits, truncating the dump it just wrote.
+func (e *Executor) runHelper(ctx context.Context, opts docker.RunOpts) (string, error) {
+	opts.RestartPolicy = container.RestartPolicyDisabled
 	return e.docker.RunContainer(ctx, opts)
+}
+
+// removeHelper stops and removes a helper container, even if ctx is already
+// cancelled. Removing an already-removed helper is harmless.
+func (e *Executor) removeHelper(ctx context.Context, helperID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), helperCleanupTimeout)
+	defer cancel()
+	_ = e.docker.StopAndRemove(cleanupCtx, helperID)
 }
 
 // Execute runs the backup described by cmd and returns the result.
@@ -296,7 +315,10 @@ func (e *Executor) runDumpViaHelper(ctx context.Context, cmd *clankv1.BackupComm
 	backupRoot := path.Join("/backups", backupDir)
 	outPath := path.Join(backupRoot, outFile)
 
-	// Determine image, env, and dump command (no shell interpolation of untrusted inputs)
+	// Determine image, env, and dump command (no shell interpolation of untrusted
+	// inputs). Dumps go to a .tmp file that is renamed into place only on success,
+	// so a partial dump never appears under the final name.
+	tmpPath := outPath + ".tmp"
 	var image string
 	var command []string
 	var env map[string]string
@@ -310,9 +332,9 @@ func (e *Executor) runDumpViaHelper(ctx context.Context, cmd *clankv1.BackupComm
 			"PGPASSWORD": envOrDefault(envVars, "POSTGRES_PASSWORD", ""),
 		}
 		command = []string{
-			`mkdir -p -- "$1" && pg_dump --clean --if-exists -h "$2" -U "$3" -- "$4" > "$5"`,
+			`mkdir -p -- "$1" && pg_dump --clean --if-exists -h "$2" -U "$3" -- "$4" > "$5" && mv -f -- "$5" "$6" || { rc=$?; rm -f -- "$5"; exit "$rc"; }`,
 			"--",
-			backupRoot, serviceSlug, user, db, outPath,
+			backupRoot, serviceSlug, user, db, tmpPath, outPath,
 		}
 
 	case "mysql":
@@ -321,17 +343,17 @@ func (e *Executor) runDumpViaHelper(ctx context.Context, cmd *clankv1.BackupComm
 			"MYSQL_PWD": envOrDefault(envVars, "MYSQL_ROOT_PASSWORD", ""),
 		}
 		command = []string{
-			`mkdir -p -- "$1" && mysqldump -h "$2" -u root --all-databases > "$3" 2>/dev/null`,
+			`mkdir -p -- "$1" && mysqldump -h "$2" -u root --all-databases > "$3" 2>/dev/null && mv -f -- "$3" "$4" || { rc=$?; rm -f -- "$3"; exit "$rc"; }`,
 			"--",
-			backupRoot, serviceSlug, outPath,
+			backupRoot, serviceSlug, tmpPath, outPath,
 		}
 
 	case "mongo":
 		image = "mongo:7"
 		command = []string{
-			`mkdir -p -- "$1" && mongodump --host "$2" --archive="$3"`,
+			`mkdir -p -- "$1" && mongodump --host "$2" --archive="$3" && mv -f -- "$3" "$4" || { rc=$?; rm -f -- "$3"; exit "$rc"; }`,
 			"--",
-			backupRoot, serviceSlug, outPath,
+			backupRoot, serviceSlug, tmpPath, outPath,
 		}
 
 	default:
@@ -342,7 +364,7 @@ func (e *Executor) runDumpViaHelper(ctx context.Context, cmd *clankv1.BackupComm
 	projectNetwork := fmt.Sprintf("clank-project-%s", cmd.GetProjectSlug())
 	helperName := fmt.Sprintf("clank-backup-%s", shortID(cmd.GetBackupId(), 8))
 
-	helperID, err := e.docker.RunContainer(ctx, docker.RunOpts{
+	helperID, err := e.runHelper(ctx, docker.RunOpts{
 		Image:      image,
 		Name:       helperName,
 		Env:        env,
@@ -356,10 +378,11 @@ func (e *Executor) runDumpViaHelper(ctx context.Context, cmd *clankv1.BackupComm
 	if err != nil {
 		return 0, fmt.Errorf("starting dump helper: %w", err)
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 
 	// Wait for completion
 	exitCode, err := e.docker.WaitContainer(ctx, helperID)
+	e.removeHelper(ctx, helperID)
 	if err != nil {
 		return 0, fmt.Errorf("waiting for dump: %w", err)
 	}
@@ -410,7 +433,9 @@ shift
 mkdir -p -- "$backup_dir"
 i=0
 for src in "$@"; do
-  tar czf "$backup_dir/volume_${i}.tar.gz" -C "$src" .
+  out="$backup_dir/volume_${i}.tar.gz"
+  tar czf "$out.tmp" -C "$src" . || { rc=$?; rm -f -- "$out.tmp"; exit "$rc"; }
+  mv -f -- "$out.tmp" "$out"
   i=$((i + 1))
 done`
 
@@ -428,9 +453,10 @@ done`
 	if err != nil {
 		return 0, nil, fmt.Errorf("starting volume backup helper: %w", err)
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 
 	exitCode, err := e.docker.WaitContainer(ctx, helperID)
+	e.removeHelper(ctx, helperID)
 	if err != nil {
 		return 0, nil, fmt.Errorf("waiting for volume backup: %w", err)
 	}
@@ -482,7 +508,7 @@ func (e *Executor) writeMetadata(ctx context.Context, cmd *clankv1.BackupCommand
 		log.Printf("Failed to write backup metadata: %v", err)
 		return
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 	_, _ = e.docker.WaitContainer(ctx, helperID)
 }
 
@@ -505,7 +531,7 @@ func (e *Executor) deleteBackup(ctx context.Context, cmd *clankv1.BackupCommand)
 	if err != nil {
 		return fmt.Errorf("starting delete helper: %w", err)
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 
 	exitCode, err := e.docker.WaitContainer(ctx, helperID)
 	if err != nil {
@@ -518,7 +544,74 @@ func (e *Executor) deleteBackup(ctx context.Context, cmd *clankv1.BackupCommand)
 	return nil
 }
 
-// enforceRetention prunes old backups beyond the retention count.
+// listBackupsScript prints "<epoch seconds> <directory>" for each completed
+// backup under $1. metadata.json is written last, so its presence marks a backup
+// as complete and its mtime is the completion time. Directories without it
+// (failed or still running) are skipped, matching the control plane, which only
+// counts completed backups towards retention.
+const listBackupsScript = `cd -- "$1" 2>/dev/null || exit 0
+for d in */; do
+  d="${d%/}"
+  [ ! -L "$d" ] && [ -f "$d/metadata.json" ] || continue
+  printf '%s %s\n' "$(stat -c %Y -- "$d/metadata.json")" "$d"
+done`
+
+type backupEntry struct {
+	id        string
+	createdAt int64 // Unix seconds
+}
+
+// parseBackupEntries parses listBackupsScript output, skipping any line that is
+// not a timestamp followed by a safe directory name.
+func parseBackupEntries(output string) []backupEntry {
+	var entries []backupEntry
+	for _, line := range strings.Split(output, "\n") {
+		ts, id, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		createdAt, err := strconv.ParseInt(ts, 10, 64)
+		if err != nil {
+			continue
+		}
+		if err := validateBackupSegment("retention_dir", id); err != nil {
+			log.Printf("Retention prune: skipping unexpected entry: %v", err)
+			continue
+		}
+		entries = append(entries, backupEntry{id: id, createdAt: createdAt})
+	}
+	return entries
+}
+
+// selectBackupsToPrune returns the IDs of the oldest backups beyond the retention
+// count, oldest first. currentID counts towards retention but is never returned.
+func selectBackupsToPrune(entries []backupEntry, currentID string, retention int) []string {
+	keep := retention
+	candidates := make([]backupEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.id == currentID {
+			keep--
+			continue
+		}
+		candidates = append(candidates, entry)
+	}
+	excess := len(candidates) - max(keep, 0)
+	if excess <= 0 {
+		return nil
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].createdAt < candidates[j].createdAt
+	})
+	ids := make([]string, excess)
+	for i := range ids {
+		ids[i] = candidates[i].id
+	}
+	return ids
+}
+
+// enforceRetention prunes the oldest completed backups beyond the retention count.
+// The backup that was just created is never pruned.
 func (e *Executor) enforceRetention(ctx context.Context, cmd *clankv1.BackupCommand) {
 	serviceDir := path.Join(cmd.GetProjectSlug(), cmd.GetServiceSlug())
 	serviceRoot := path.Join("/backups", serviceDir)
@@ -527,30 +620,17 @@ func (e *Executor) enforceRetention(ctx context.Context, cmd *clankv1.BackupComm
 		retention = 5
 	}
 
-	// List backup directories sorted by name (which includes the backup ID)
-	output, err := e.execInHelper(ctx, `ls -1 -- "$1" 2>/dev/null || true`, serviceRoot)
+	output, err := e.execInHelper(ctx, listBackupsScript, serviceRoot)
 	if err != nil {
+		log.Printf("Retention prune: listing backups in %s failed: %v", serviceDir, err)
 		return
 	}
 
-	dirs := strings.Fields(strings.TrimSpace(output))
-	if len(dirs) <= retention {
-		return
-	}
-
-	// Sort by creation time via metadata.json if available, else by name
-	sort.Strings(dirs)
-
-	// Delete the oldest ones
-	toDelete := len(dirs) - retention
-	for i := 0; i < toDelete; i++ {
-		if err := validateBackupSegment("retention_dir", dirs[i]); err != nil {
-			log.Printf("Retention prune: skipping unsafe directory entry %q: %v", dirs[i], err)
-			continue
+	for _, id := range selectBackupsToPrune(parseBackupEntries(output), cmd.GetBackupId(), retention) {
+		log.Printf("Retention prune: deleting backup dir %s/%s", serviceDir, id)
+		if _, err := e.execInHelper(ctx, `rm -rf -- "$1"`, path.Join(serviceRoot, id)); err != nil {
+			log.Printf("Retention prune: deleting %s/%s failed: %v", serviceDir, id, err)
 		}
-		targetPath := path.Join(serviceRoot, dirs[i])
-		log.Printf("Retention prune: deleting backup dir %s/%s", serviceDir, dirs[i])
-		_, _ = e.execInHelper(ctx, `rm -rf -- "$1"`, targetPath)
 	}
 }
 
@@ -573,12 +653,18 @@ func (e *Executor) execInHelper(ctx context.Context, shellCmd string, args ...st
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 
-	_, _ = e.docker.WaitContainer(ctx, helperID)
+	exitCode, err := e.docker.WaitContainer(ctx, helperID)
+	if err != nil {
+		return "", fmt.Errorf("waiting for helper: %w", err)
+	}
+	if exitCode != 0 {
+		return "", fmt.Errorf("helper exited with code %d", exitCode)
+	}
 
-	// Read and demux Docker multiplexed stdout/stderr logs
-	reader, err := e.docker.ContainerLogs(ctx, helperID, false, "all")
+	// Read and demux Docker multiplexed stdout/stderr output
+	reader, err := e.docker.ContainerOutput(ctx, helperID)
 	if err != nil {
 		return "", err
 	}

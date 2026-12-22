@@ -44,6 +44,11 @@ type RunOpts struct {
 	Entrypoint    []string                // Override the image ENTRYPOINT (nil = keep image default)
 	Volumes       []VolumeMount           // Persistent volume mounts
 	Healthcheck   *container.HealthConfig // Docker HEALTHCHECK to inject (nil = keep image default)
+
+	// RestartPolicy defaults to unless-stopped when empty. One-shot containers
+	// must use container.RestartPolicyDisabled, otherwise Docker re-runs them
+	// as soon as they exit successfully.
+	RestartPolicy container.RestartPolicyMode
 }
 
 // NetworkInfo describes a Docker network for pruning purposes.

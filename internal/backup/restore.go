@@ -87,7 +87,7 @@ func (e *Executor) backupDirExists(ctx context.Context, cmd *clankv1.BackupComma
 	if err != nil {
 		return false, fmt.Errorf("starting backup check helper: %w", err)
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 
 	exitCode, err := e.docker.WaitContainer(ctx, helperID)
 	if err != nil {
@@ -152,7 +152,7 @@ func (e *Executor) restoreDatabase(ctx context.Context, cmd *clankv1.BackupComma
 	projectNetwork := fmt.Sprintf("clank-project-%s", cmd.GetProjectSlug())
 	helperName := fmt.Sprintf("clank-restore-db-%s", shortID(cmd.GetBackupId(), 8))
 
-	helperID, err := e.docker.RunContainer(ctx, docker.RunOpts{
+	helperID, err := e.runHelper(ctx, docker.RunOpts{
 		Image:      image,
 		Name:       helperName,
 		Env:        env,
@@ -166,7 +166,7 @@ func (e *Executor) restoreDatabase(ctx context.Context, cmd *clankv1.BackupComma
 	if err != nil {
 		return fmt.Errorf("starting database restore helper: %w", err)
 	}
-	defer func() { _ = e.docker.StopAndRemove(ctx, helperID) }()
+	defer e.removeHelper(ctx, helperID)
 
 	exitCode, err := e.docker.WaitContainer(ctx, helperID)
 	if err != nil {
@@ -217,7 +217,7 @@ func (e *Executor) restoreVolumes(ctx context.Context, cmd *clankv1.BackupComman
 		}
 
 		exitCode, waitErr := e.docker.WaitContainer(ctx, helperID)
-		_ = e.docker.StopAndRemove(ctx, helperID)
+		e.removeHelper(ctx, helperID)
 		if waitErr != nil {
 			return fmt.Errorf("waiting for volume restore of %s: %w", volName, waitErr)
 		}
