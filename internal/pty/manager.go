@@ -148,7 +148,7 @@ func (m *Manager) ActiveCount() int {
 	return len(m.sessions)
 }
 
-// Handle dispatches a PtyCommand from the control plane.
+// Handle dispatches a PtyCommand from the control plane synchronously.
 func (m *Manager) Handle(ctx context.Context, cmd *clankv1.PtyCommand) {
 	if cmd == nil {
 		return
@@ -168,41 +168,96 @@ func (m *Manager) Handle(ctx context.Context, cmd *clankv1.PtyCommand) {
 	}
 }
 
-func (m *Manager) handleOpen(ctx context.Context, cmd *clankv1.PtyCommand) {
+// HandleAsync dispatches a PtyCommand for the control stream receive loop.
+// OPEN registers the session as pending synchronously before spawning the
+// Docker attach goroutine so an immediately following CLOSE cannot overtake it.
+func (m *Manager) HandleAsync(ctx context.Context, cmd *clankv1.PtyCommand) {
+	if cmd == nil {
+		return
+	}
+
+	switch cmd.GetAction() {
+	case clankv1.PtyCommand_OPEN:
+		sessionID, containerName, ok := m.reserveOpen(cmd)
+		if !ok {
+			return
+		}
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("PANIC in PTY open goroutine for session %s: %v", sessionID, r)
+					m.mu.Lock()
+					delete(m.pending, sessionID)
+					delete(m.cancelled, sessionID)
+					m.mu.Unlock()
+				}
+			}()
+			m.completeOpen(ctx, cmd, sessionID, containerName)
+		}()
+	case clankv1.PtyCommand_INPUT:
+		m.handleInput(cmd)
+	case clankv1.PtyCommand_RESIZE:
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("PANIC in PTY resize goroutine: %v", r)
+				}
+			}()
+			m.handleResize(ctx, cmd)
+		}()
+	case clankv1.PtyCommand_CLOSE:
+		m.handleClose(cmd)
+	default:
+		m.emitError(cmd.GetSessionId(), fmt.Sprintf("unknown PTY action: %v", cmd.GetAction()), false)
+	}
+}
+
+func (m *Manager) reserveOpen(cmd *clankv1.PtyCommand) (string, string, bool) {
 	sessionID := strings.TrimSpace(cmd.GetSessionId())
 	if sessionID == "" {
 		m.emitError("", "session_id is required", true)
-		return
+		return "", "", false
 	}
 	containerName := strings.TrimSpace(cmd.GetContainerName())
 	if containerName == "" {
 		m.emitError(sessionID, "container_name is required", true)
-		return
+		return "", "", false
 	}
 	if m.docker == nil {
 		m.emitError(sessionID, "docker client unavailable", true)
-		return
+		return "", "", false
 	}
 
 	m.mu.Lock()
 	if _, exists := m.sessions[sessionID]; exists {
 		m.mu.Unlock()
 		m.emitError(sessionID, "PTY session already exists", true)
-		return
+		return "", "", false
 	}
 	if _, opening := m.pending[sessionID]; opening {
 		m.mu.Unlock()
 		m.emitError(sessionID, "PTY session is already opening", true)
-		return
+		return "", "", false
 	}
 	if len(m.sessions)+len(m.pending) >= m.maxSessions {
 		m.mu.Unlock()
 		m.emitError(sessionID, fmt.Sprintf("maximum concurrent PTY sessions (%d) reached", m.maxSessions), true)
-		return
+		return "", "", false
 	}
 	m.pending[sessionID] = struct{}{}
 	m.mu.Unlock()
+	return sessionID, containerName, true
+}
 
+func (m *Manager) handleOpen(ctx context.Context, cmd *clankv1.PtyCommand) {
+	sessionID, containerName, ok := m.reserveOpen(cmd)
+	if !ok {
+		return
+	}
+	m.completeOpen(ctx, cmd, sessionID, containerName)
+}
+
+func (m *Manager) completeOpen(ctx context.Context, cmd *clankv1.PtyCommand, sessionID, containerName string) {
 	cols := clampCols(int(cmd.GetCols()))
 	rows := clampRows(int(cmd.GetRows()))
 

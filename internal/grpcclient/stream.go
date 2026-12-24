@@ -248,10 +248,11 @@ func ReceiveCommands(ctx context.Context, stream ConnectStream, handlers Command
 		case *clankv1.ControlMessage_PtyCmd:
 			if handlers.OnPtyCommand != nil {
 				cmd := p.PtyCmd
-				// Keep INPUT and CLOSE ordered inline so rapid keystrokes do not reorder;
-				// run OPEN and RESIZE asynchronously because they perform Docker API calls.
-				if cmd.GetAction() == clankv1.PtyCommand_INPUT || cmd.GetAction() == clankv1.PtyCommand_CLOSE {
-					func() {
+				// Keep OPEN, INPUT, and CLOSE ordered inline so OPEN registers as
+				// pending before a fast CLOSE can overtake it (the handler itself
+				// runs the Docker attach asynchronously). RESIZE runs in a goroutine.
+				if cmd.GetAction() == clankv1.PtyCommand_RESIZE {
+					go func() {
 						defer func() {
 							if r := recover(); r != nil {
 								log.Printf("PANIC in PTY command handler: %v", r)
@@ -260,7 +261,7 @@ func ReceiveCommands(ctx context.Context, stream ConnectStream, handlers Command
 						handlers.OnPtyCommand(ctx, stream, cmd)
 					}()
 				} else {
-					go func() {
+					func() {
 						defer func() {
 							if r := recover(); r != nil {
 								log.Printf("PANIC in PTY command handler: %v", r)

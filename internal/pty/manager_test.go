@@ -495,3 +495,52 @@ func TestManager_ErrorPropagationAndValidation(t *testing.T) {
 		t.Fatalf("ActiveCount after failed open = %d, want 0", mgr.ActiveCount())
 	}
 }
+
+type blockingDockerPTY struct {
+	*fakeDockerPTY
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingDockerPTY) ExecAttachPTY(ctx context.Context, containerName string, command []string, cols, rows int) (*docker.PTYSession, error) {
+	close(b.entered)
+	<-b.release
+	return b.fakeDockerPTY.ExecAttachPTY(ctx, containerName, command, cols, rows)
+}
+
+func TestHandleAsync_ImmediateCloseCancelsPendingOpen(t *testing.T) {
+	fake := &blockingDockerPTY{
+		fakeDockerPTY: newFakeDockerPTY(),
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	mgr := NewManager(fake, func(*clankv1.PtyOutput) {})
+	defer mgr.CloseAll()
+
+	// OPEN registers pending synchronously; CLOSE arrives immediately after
+	mgr.HandleAsync(context.Background(), &clankv1.PtyCommand{
+		SessionId:     "s-fast-close",
+		Action:        clankv1.PtyCommand_OPEN,
+		ContainerName: "clank-app-1",
+	})
+	mgr.HandleAsync(context.Background(), &clankv1.PtyCommand{
+		SessionId: "s-fast-close",
+		Action:    clankv1.PtyCommand_CLOSE,
+	})
+
+	<-fake.entered
+	close(fake.release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		pending := len(mgr.pending)
+		active := len(mgr.sessions)
+		mgr.mu.Unlock()
+		if pending == 0 && active == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected session to be cancelled and not left active (active=%d)", mgr.ActiveCount())
+}

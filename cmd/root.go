@@ -27,5 +27,5 @@ func Execute() error {
 }
 
 func init() {
-	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default ~/.clank-agent/config.yaml)")
+	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config directory (default ~/.clank-agent or /etc/clank-agent)")
 }

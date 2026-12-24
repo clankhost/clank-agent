@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
+
+const gitCmdWaitDelay = 10 * time.Second
 
 // CloneRepo clones a git repository to a temporary directory.
 // Returns the clone directory and HEAD commit SHA.
@@ -26,6 +29,8 @@ func CloneRepo(ctx context.Context, repoURL, branch, gitToken string) (cloneDir 
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = os.TempDir()
+	cmd.WaitDelay = gitCmdWaitDelay
+	configureGitProcessGroup(cmd)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 
 	// Use GIT_ASKPASS to supply credentials without exposing the token
@@ -64,6 +69,8 @@ func CloneRepo(ctx context.Context, repoURL, branch, gitToken string) (cloneDir 
 	// Get HEAD SHA
 	shaCmd := exec.CommandContext(ctx, "git", "rev-parse", "HEAD")
 	shaCmd.Dir = cloneDir
+	shaCmd.WaitDelay = gitCmdWaitDelay
+	configureGitProcessGroup(shaCmd)
 	shaBytes, err := shaCmd.Output()
 	if err != nil {
 		// Non-fatal — continue without SHA

@@ -192,9 +192,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		if err != nil && isAuthenticationFailure(err) {
 			if recoverErr := a.recoverCredentials(ctx, true); recoverErr == nil {
-				wait = reconnectBaseWait
-				quiet = false
-				continue
+				log.Printf("[credentials] Credentials recovered; reconnecting with backoff")
 			} else {
 				log.Printf("[credentials] Authenticated channel unavailable and recovery failed: %v", recoverErr)
 			}

@@ -937,6 +937,9 @@ func (m *Manager) ExecInContainer(ctx context.Context, containerNameOrID string,
 	case <-ctx.Done():
 		hijack.Close()
 		<-copyDone
+		if m.cleanupCancelledExec(ctx, execResp.ID) {
+			return nil, fmt.Errorf("exec cancelled (process may still be running inside container): %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("exec cancelled: %w", ctx.Err())
 	case copyErr := <-copyDone:
 		if copyErr != nil && copyErr != io.EOF {
@@ -955,6 +958,30 @@ func (m *Manager) ExecInContainer(ctx context.Context, containerNameOrID string,
 		Stderr:    stderrBuf.buf.String(),
 		Truncated: stdoutBuf.truncated || stderrBuf.truncated,
 	}, nil
+}
+
+// cleanupCancelledExec checks whether a cancelled exec process is still running,
+// attempts to signal its PID when permitted, and returns true if the process
+// could not be confirmed stopped.
+func (m *Manager) cleanupCancelledExec(ctx context.Context, execID string) bool {
+	inspectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+
+	info, err := m.cli.ContainerExecInspect(inspectCtx, execID)
+	if err != nil {
+		return true
+	}
+	if !info.Running {
+		return false
+	}
+	if info.Pid > 0 && signalExecProcess(info.Pid) {
+		time.Sleep(200 * time.Millisecond)
+		if recheck, recheckErr := m.cli.ContainerExecInspect(inspectCtx, execID); recheckErr == nil && !recheck.Running {
+			return false
+		}
+	}
+	fmt.Printf("Warning: cancelled exec %s (pid %d) may still be running inside container\n", execID, info.Pid)
+	return true
 }
 
 // ExecAttachPTY attaches an interactive PTY exec session inside a running

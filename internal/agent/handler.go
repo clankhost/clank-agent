@@ -129,7 +129,7 @@ func (h *CommandHandler) HandlePtyCommand(ctx context.Context, cmd *clankv1.PtyC
 	if h.ptyMgr == nil {
 		return
 	}
-	h.ptyMgr.Handle(ctx, cmd)
+	h.ptyMgr.HandleAsync(ctx, cmd)
 }
 
 // CloseAllPTY closes all active interactive PTY sessions.

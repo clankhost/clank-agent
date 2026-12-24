@@ -64,9 +64,13 @@ var serviceStatusCmd = &cobra.Command{
 }
 
 func installLaunchd() error {
-	// Resolve paths
-	binPath, err := filepath.Abs(os.Args[0])
-	if err != nil {
+	// Resolve executable path (os.Args[0] may be a bare name resolved via PATH)
+	binPath, err := os.Executable()
+	if err == nil {
+		if resolved, evalErr := filepath.EvalSymlinks(binPath); evalErr == nil {
+			binPath = resolved
+		}
+	} else {
 		binPath = "/opt/clank/bin/clank-agent"
 	}
 

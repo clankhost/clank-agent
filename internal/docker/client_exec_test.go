@@ -239,6 +239,9 @@ func TestExecInContainer_RespectsContextCancel(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error on hanging exec")
 	}
+	if !strings.Contains(err.Error(), "may still be running") {
+		t.Fatalf("expected still-running warning in error, got %q", err.Error())
+	}
 }
 
 func writeHijackedPTYStream(w http.ResponseWriter, r *http.Request, output []byte) {

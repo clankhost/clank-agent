@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -38,17 +39,17 @@ func runUninstall(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("uninstall must be run as root (use sudo)")
 	}
 
-	configDir := agent.DefaultConfigDir()
-	if cfgFile != "" {
-		configDir = cfgFile
-	}
+	configDir := resolveUninstallConfigDir(cfgFile)
 
 	// Show what will be removed
 	fmt.Println("This will remove the Clank agent from this server:")
 	fmt.Println()
 
-	if runtime.GOOS == "linux" {
+	switch runtime.GOOS {
+	case "linux":
 		fmt.Printf("  • Stop and remove systemd service (%s)\n", serviceName)
+	case "darwin":
+		fmt.Printf("  • Stop and remove launchd service (%s)\n", launchdLabel)
 	}
 	fmt.Printf("  • Remove binary (%s)\n", installDir)
 	fmt.Printf("  • Remove symlink (%s)\n", symlinkPath)
@@ -80,9 +81,16 @@ func runUninstall(cmd *cobra.Command, args []string) error {
 		removeAllManagedContainers()
 	}
 
-	// 2. Stop and remove systemd service (Linux)
-	if runtime.GOOS == "linux" {
+	// 2. Stop and remove background service
+	switch runtime.GOOS {
+	case "linux":
 		removeSystemdService()
+	case "darwin":
+		if err := uninstallLaunchd(); err != nil {
+			fmt.Printf("  ⚠ Could not remove launchd service %s: %v\n", launchdLabel, err)
+		} else {
+			fmt.Printf("  ✓ Removed launchd service %s\n", launchdLabel)
+		}
 	}
 
 	// 3. Remove binary and install directory
@@ -99,8 +107,8 @@ func runUninstall(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  ✓ Removed %s\n", symlinkPath)
 	}
 
-	// 5. Remove config directory
-	if err := os.RemoveAll(configDir); err != nil {
+	// 5. Remove known agent files from config directory (never wipe unrelated files)
+	if err := removeAgentConfigDir(configDir); err != nil {
 		fmt.Printf("  ⚠ Could not remove %s: %v\n", configDir, err)
 	} else {
 		fmt.Printf("  ✓ Removed %s\n", configDir)
@@ -144,11 +152,77 @@ func removeAllManagedContainers() {
 	for _, c := range containers {
 		name := c.Name
 		if name == "" {
-			name = c.ContainerID[:12]
+			name = c.ContainerID[:min(12, len(c.ContainerID))]
 		}
-		_ = mgr.StopAndRemove(context.Background(), c.ContainerID)
-		fmt.Printf("  ✓ Removed container %s\n", name)
+		if err := mgr.StopAndRemove(context.Background(), c.ContainerID); err != nil {
+			fmt.Printf("  ⚠ Could not remove container %s: %v\n", name, err)
+		} else {
+			fmt.Printf("  ✓ Removed container %s\n", name)
+		}
 	}
+}
+
+func resolveUninstallConfigDir(cfgFlag string) string {
+	if cfgFlag == "" {
+		return agent.DefaultConfigDir()
+	}
+	if info, err := os.Stat(cfgFlag); err == nil && !info.IsDir() {
+		return filepath.Dir(cfgFlag)
+	}
+	return cfgFlag
+}
+
+// removeAgentConfigDir removes only known Clank agent config and certificate
+// artifacts after verifying that configDir actually holds a Clank agent config.
+// The directory itself is removed only if it becomes empty, so passing a shared
+// directory such as /etc never deletes unrelated files.
+func removeAgentConfigDir(configDir string) error {
+	info, err := os.Stat(configDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", configDir)
+	}
+
+	cfgPath := filepath.Join(configDir, "config.yaml")
+	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+		return fmt.Errorf("%s does not contain config.yaml; refusing to remove", configDir)
+	} else if err != nil {
+		return err
+	}
+
+	knownFiles := []string{
+		"config.yaml",
+		"client.crt",
+		"client.key",
+		"ca.crt",
+		"current-credentials",
+		"rotation.csr",
+	}
+	for _, name := range knownFiles {
+		if err := os.Remove(filepath.Join(configDir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	// Remove agent-managed credential bundle subdirectories
+	for _, sub := range []string{"credential-bundles", "certs"} {
+		subPath := filepath.Join(configDir, sub)
+		if err := os.RemoveAll(subPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	// Remove the directory itself only if it is now empty
+	if err := os.Remove(configDir); err != nil && !os.IsNotExist(err) {
+		// Non-empty directory (shared dir like /etc): leave it intact
+		return nil
+	}
+	return nil
 }
 
 func init() {
