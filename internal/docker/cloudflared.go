@@ -15,8 +15,25 @@ const (
 	cloudflaredImage         = "cloudflare/cloudflared:latest"
 )
 
-func cloudflaredCmd(tunnelToken string) []string {
-	return []string{"tunnel", "run", "--token", tunnelToken}
+// cloudflaredCmd is the tunnel command. The token is passed through the
+// TUNNEL_TOKEN environment variable rather than "--token <value>": process
+// arguments are readable by every local user via ps and /proc/<pid>/cmdline.
+var cloudflaredCmd = []string{"tunnel", "--no-autoupdate", "run"}
+
+const cloudflaredTokenEnv = "TUNNEL_TOKEN"
+
+func cloudflaredEnv(tunnelToken string) []string {
+	return []string{cloudflaredTokenEnv + "=" + tunnelToken}
+}
+
+// cloudflaredRunsToken reports whether a cloudflared container config runs
+// tunnelToken in the current (environment-variable) form. Containers started
+// by older agents with --token in argv do not match, so they get replaced.
+func cloudflaredRunsToken(cfg *container.Config, tunnelToken string) bool {
+	if cfg == nil || !slices.Equal(cfg.Cmd, cloudflaredCmd) {
+		return false
+	}
+	return slices.Contains(cfg.Env, cloudflaredTokenEnv+"="+tunnelToken)
 }
 
 // EnsureCloudflared ensures a cloudflared tunnel container is running with
@@ -43,7 +60,7 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 			return fmt.Errorf("inspecting cloudflared: %w", err)
 		}
 		runningImage = inspect.Image
-		sameToken = inspect.Config != nil && slices.Equal(inspect.Config.Cmd, cloudflaredCmd(tunnelToken))
+		sameToken = cloudflaredRunsToken(inspect.Config, tunnelToken)
 	}
 
 	if err := m.pullOrUseLocal(ctx, cloudflaredImage); err != nil {
@@ -79,10 +96,11 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 
 	config := &container.Config{
 		Image: cloudflaredImage,
-		Cmd:   cloudflaredCmd(tunnelToken),
+		Cmd:   cloudflaredCmd,
+		Env:   cloudflaredEnv(tunnelToken),
 		Labels: map[string]string{
 			"clank.cloudflared": "true",
-			"clank.managed":    "true",
+			"clank.managed":     "true",
 		},
 	}
 
@@ -137,7 +155,8 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 
 	config := &container.Config{
 		Image: cloudflaredImage,
-		Cmd:   cloudflaredCmd(tunnelToken),
+		Cmd:   cloudflaredCmd,
+		Env:   cloudflaredEnv(tunnelToken),
 		Labels: map[string]string{
 			"clank.cftunnel.name":     name,
 			"clank.cftunnel.endpoint": "true",

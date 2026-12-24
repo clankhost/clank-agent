@@ -19,7 +19,8 @@ type ImageMeta struct {
 	Healthcheck  *HealthcheckMeta
 	Cmd          []string
 	Entrypoint   []string
-	Volumes      []string // VOLUME directive paths from the Dockerfile
+	Volumes      []string          // VOLUME directive paths from the Dockerfile
+	Labels       map[string]string // LABELs baked into the image
 }
 
 // HealthcheckMeta describes a HEALTHCHECK instruction from a Dockerfile.
@@ -32,12 +33,12 @@ type HealthcheckMeta struct {
 
 // ContainerInspection holds state extracted from a running/stopped container.
 type ContainerInspection struct {
-	State    string // "running", "exited", etc.
-	ExitCode int
+	State     string // "running", "exited", etc.
+	ExitCode  int
 	OOMKilled bool
-	IP       string
-	Networks []string
-	Ports    []DiscoveredPort
+	IP        string
+	Networks  []string
+	Ports     []DiscoveredPort
 }
 
 // DiscoveredPort represents a port found via image EXPOSE, config, or probing.
@@ -71,6 +72,7 @@ func (m *Manager) InspectImage(ctx context.Context, imageRef string) (*ImageMeta
 
 		meta.Cmd = inspect.Config.Cmd
 		meta.Entrypoint = inspect.Config.Entrypoint
+		meta.Labels = inspect.Config.Labels
 
 		// Extract VOLUME directives
 		if len(inspect.Config.Volumes) > 0 {

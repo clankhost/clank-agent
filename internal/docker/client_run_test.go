@@ -24,6 +24,11 @@ func TestRunContainerRestartPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var got container.RestartPolicyMode
 			mgr := newTestDockerManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "/images/") {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"Id":"sha256:img","Config":{}}`))
+					return
+				}
 				if strings.HasSuffix(r.URL.Path, "/containers/create") {
 					var body struct{ HostConfig container.HostConfig }
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

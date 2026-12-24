@@ -341,10 +341,18 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 	}
 	resources.PidsLimit = int64Ptr(512)
 
+	// Docker merges image LABELs into the container's labels. Override every
+	// inherited traefik.* / clank.* label so an image cannot inject Traefik
+	// routers (hijacking other hostnames) or impersonate Clank containers.
+	labels, err := m.neutralizedLabels(ctx, opts.Image, opts.Labels)
+	if err != nil {
+		return "", err
+	}
+
 	config := &container.Config{
 		Image:        opts.Image,
 		Env:          env,
-		Labels:       opts.Labels,
+		Labels:       labels,
 		ExposedPorts: nat.PortSet{exposedPort: struct{}{}},
 	}
 	if len(opts.Command) > 0 {
@@ -362,6 +370,9 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 	for _, vol := range opts.Volumes {
 		if !IsValidMountPath(vol.MountPath) {
 			return "", fmt.Errorf("invalid volume mount path: %s", vol.MountPath)
+		}
+		if err := validateMountVolume(vol.Name, opts.AllowReservedVolumes); err != nil {
+			return "", err
 		}
 		mounts = append(mounts, mount.Mount{
 			Type:     mount.TypeVolume,
@@ -423,6 +434,39 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 	}
 
 	return resp.ID, nil
+}
+
+// validateMountVolume checks a named volume before it is mounted. Reserved
+// agent/platform volumes are refused unless the caller is an agent-owned
+// helper that explicitly needs one (e.g. backups mounting clank-backups).
+func validateMountVolume(name string, allowReserved bool) error {
+	if allowReserved {
+		if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, "/\\") {
+			return fmt.Errorf("invalid volume name %q", name)
+		}
+		return nil
+	}
+	return ValidateVolumeName(name)
+}
+
+// neutralizedLabels inspects image and returns containerLabels with every
+// inherited traefik.* / clank.* image label overridden. It fails closed: an
+// image that cannot be inspected cannot be started either.
+func (m *Manager) neutralizedLabels(ctx context.Context, image string, containerLabels map[string]string) (map[string]string, error) {
+	inspect, _, err := m.cli.ImageInspectWithRaw(ctx, image)
+	if err != nil {
+		return nil, fmt.Errorf("inspecting image %s labels: %w", image, err)
+	}
+	var imageLabels map[string]string
+	if inspect.Config != nil {
+		imageLabels = inspect.Config.Labels
+	}
+	labels, neutralized := NeutralizeImageLabels(imageLabels, containerLabels)
+	if len(neutralized) > 0 {
+		log.Printf("Neutralized %d traefik/clank label(s) inherited from image %s: %s",
+			len(neutralized), image, strings.Join(neutralized, ", "))
+	}
+	return labels, nil
 }
 
 // StopAndRemove stops and removes a container.
@@ -1212,6 +1256,27 @@ func IsValidImageUser(user string) bool {
 	return user != "" && len(user) <= 128 && safeImgUserRe.MatchString(user)
 }
 
+// volumeInitTimeout bounds how long the volume-ownership init container may run.
+const volumeInitTimeout = 5 * time.Minute
+
+// volumeInitHostConfig returns the sandboxed host config for the
+// volume-ownership init container.
+func volumeInitHostConfig(mounts []mount.Mount) *container.HostConfig {
+	return &container.HostConfig{
+		Mounts:        mounts,
+		NetworkMode:   "none",
+		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyDisabled},
+		CapDrop:       []string{"ALL"},
+		CapAdd:        []string{"CHOWN", "DAC_OVERRIDE", "FOWNER"},
+		SecurityOpt:   []string{"no-new-privileges:true"},
+		Resources: container.Resources{
+			Memory:    256 * 1024 * 1024,
+			NanoCPUs:  1e9,
+			PidsLimit: int64Ptr(64),
+		},
+	}
+}
+
 func uniqueInitContainerName() string {
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err == nil {
@@ -1251,6 +1316,9 @@ func (m *Manager) EnsureVolumeOwnership(ctx context.Context, imageName string, v
 		if !IsValidMountPath(vol.MountPath) {
 			return fmt.Errorf("invalid volume mount path %q for volume ownership", vol.MountPath)
 		}
+		if err := ValidateVolumeName(vol.Name); err != nil {
+			return fmt.Errorf("volume ownership: %w", err)
+		}
 		initMounts = append(initMounts, mount.Mount{
 			Type:   mount.TypeVolume,
 			Source: vol.Name,
@@ -1264,14 +1332,20 @@ func (m *Manager) EnsureVolumeOwnership(ctx context.Context, imageName string, v
 	cmd = append(cmd, mountPaths...)
 	initName := uniqueInitContainerName()
 
+	// The init container runs the customer's image as root, so sandbox it at
+	// least as tightly as the service itself: no network, only the
+	// capabilities chown needs, no privilege escalation, bounded resources and
+	// runtime, and never restarted.
+	ctx, cancel := context.WithTimeout(ctx, volumeInitTimeout)
+	defer cancel()
+
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
-		Image:      imageName,
-		Entrypoint: []string{"/bin/sh", "-c"},
-		Cmd:        cmd,
-		User:       "root",
-	}, &container.HostConfig{
-		Mounts: initMounts,
-	}, nil, nil, initName)
+		Image:           imageName,
+		Entrypoint:      []string{"/bin/sh", "-c"},
+		Cmd:             cmd,
+		User:            "root",
+		NetworkDisabled: true,
+	}, volumeInitHostConfig(initMounts), nil, nil, initName)
 	if err != nil {
 		fmt.Printf("Warning: failed to create volume init container: %v\n", err)
 		return nil

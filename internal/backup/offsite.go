@@ -36,7 +36,7 @@ func validateOffsiteURL(rawURL string, allowLoopbackHTTP bool) error {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("invalid offsite URL: %w", err)
+		return fmt.Errorf("invalid offsite URL %s: %w", redactURL(trimmed), scrubURLError(err, trimmed))
 	}
 	if u.Host == "" {
 		return fmt.Errorf("invalid offsite URL: missing host")
@@ -67,6 +67,53 @@ func redactURL(rawURL string) string {
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String()
+}
+
+// scrubURLError strips a presigned URL out of err before it is logged or sent
+// to the control plane. net/http wraps transport failures in *url.Error, whose
+// message embeds the full request URL including its signature query string;
+// redactURL in the surrounding message is useless if %w re-adds it.
+func scrubURLError(err error, rawURL string) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	msg := err.Error()
+	scrubbed := msg
+	for _, secret := range urlSecrets(rawURL) {
+		scrubbed = strings.ReplaceAll(scrubbed, secret, "[REDACTED]")
+	}
+	if scrubbed != msg {
+		return errors.New(scrubbed)
+	}
+	return err
+}
+
+// urlSecrets returns the parts of rawURL that must never appear in logs: the
+// full URL, its query string and any userinfo.
+func urlSecrets(rawURL string) []string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil
+	}
+	secrets := []string{trimmed}
+	if rawURL != trimmed {
+		secrets = append(secrets, rawURL)
+	}
+	if u, err := url.Parse(trimmed); err == nil {
+		if u.RawQuery != "" {
+			secrets = append(secrets, u.RawQuery)
+		}
+		if u.User != nil {
+			secrets = append(secrets, u.User.String())
+		}
+	} else if i := strings.IndexByte(trimmed, '?'); i >= 0 && i+1 < len(trimmed) {
+		secrets = append(secrets, trimmed[i+1:])
+	}
+	return secrets
 }
 
 // sanitizeDBEnvVars returns a copy of envVars with all internal __CLANK_* keys removed
@@ -155,14 +202,14 @@ func (e *Executor) uploadOffsite(ctx context.Context, cmd *clankv1.BackupCommand
 
 	req, err := http.NewRequestWithContext(uploadCtx, http.MethodPut, uploadURL, tmpFile)
 	if err != nil {
-		return fmt.Errorf("creating offsite PUT request: %w", err)
+		return fmt.Errorf("creating offsite PUT request: %w", scrubURLError(err, uploadURL))
 	}
 	req.Header.Set("Content-Type", "application/gzip")
 	req.ContentLength = info.Size()
 
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("uploading archive to %s: %w", redactURL(uploadURL), err)
+		return fmt.Errorf("uploading archive to %s: %w", redactURL(uploadURL), scrubURLError(err, uploadURL))
 	}
 	defer resp.Body.Close()
 
@@ -228,12 +275,12 @@ func (e *Executor) downloadOffsite(ctx context.Context, cmd *clankv1.BackupComma
 
 	req, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return fmt.Errorf("creating offsite GET request: %w", err)
+		return fmt.Errorf("creating offsite GET request: %w", scrubURLError(err, downloadURL))
 	}
 
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("downloading archive from %s: %w", redactURL(downloadURL), err)
+		return fmt.Errorf("downloading archive from %s: %w", redactURL(downloadURL), scrubURLError(err, downloadURL))
 	}
 	defer resp.Body.Close()
 

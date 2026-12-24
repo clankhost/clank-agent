@@ -49,6 +49,11 @@ type RunOpts struct {
 	// must use container.RestartPolicyDisabled, otherwise Docker re-runs them
 	// as soon as they exit successfully.
 	RestartPolicy container.RestartPolicyMode
+
+	// AllowReservedVolumes lets an agent-owned helper (e.g. backup/restore)
+	// mount platform volumes such as clank-backups. It must never be set for
+	// customer service containers: reserved volumes hold TLS keys and backups.
+	AllowReservedVolumes bool
 }
 
 // NetworkInfo describes a Docker network for pruning purposes.

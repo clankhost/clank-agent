@@ -196,6 +196,8 @@ func (e *Executor) runHelper(ctx context.Context, opts docker.RunOpts) (string, 
 		return "", fmt.Errorf("ensuring backup helper image %s: %w", opts.Image, err)
 	}
 	opts.RestartPolicy = container.RestartPolicyDisabled
+	// Backup helpers are agent-owned and must reach the clank-backups volume.
+	opts.AllowReservedVolumes = true
 	return e.docker.RunContainer(ctx, opts)
 }
 

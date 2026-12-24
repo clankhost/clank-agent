@@ -23,7 +23,25 @@ var (
 	enrollServer        string
 	enrollCAFingerprint string
 	enrollMode          string
+	enrollInsecure      bool
 )
+
+// checkEnrollTrust decides whether a direct-mode enrollment may proceed.
+// Without a CA fingerprint the enrollment TLS handshake cannot verify the
+// control plane, so an on-path attacker could capture the enrollment token
+// and hand the agent its own CA. That is refused unless the operator
+// explicitly opts in with --insecure.
+func checkEnrollTrust(isTunnel bool, caFingerprint string, insecure bool) error {
+	if isTunnel || caFingerprint != "" {
+		return nil
+	}
+	if !insecure {
+		return fmt.Errorf("--ca-fingerprint is required for direct-mode enrollment " +
+			"(copy the CA fingerprint shown in the Clank UI); pass --insecure to enroll " +
+			"WITHOUT verifying the control plane's certificate")
+	}
+	return nil
+}
 
 func runEnroll(cmd *cobra.Command, args []string) error {
 	if enrollToken == "" {
@@ -35,11 +53,14 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 
 	isTunnel := enrollMode == "tunnel"
 
+	if err := checkEnrollTrust(isTunnel, enrollCAFingerprint, enrollInsecure); err != nil {
+		return err
+	}
 	if !isTunnel && enrollCAFingerprint == "" {
-		fmt.Println("WARNING: --ca-fingerprint not provided. The server certificate will NOT be")
-		fmt.Println("verified during enrollment. This is vulnerable to man-in-the-middle attacks.")
-		fmt.Println("For production use, always supply the CA fingerprint shown in the Clank UI.")
-		fmt.Println()
+		fmt.Fprintln(os.Stderr, "WARNING: --insecure: the control plane's certificate will NOT be verified")
+		fmt.Fprintln(os.Stderr, "during enrollment. A man-in-the-middle could capture the enrollment token")
+		fmt.Fprintln(os.Stderr, "and take control of this agent. Use --ca-fingerprint for production.")
+		fmt.Fprintln(os.Stderr)
 	}
 
 	// Determine config/cert directory
@@ -132,6 +153,8 @@ func init() {
 	enrollCmd.Flags().StringVar(&enrollServer, "server", "", "gRPC endpoint host:port (required)")
 	enrollCmd.Flags().StringVar(&enrollCAFingerprint, "ca-fingerprint", "",
 		"SHA-256 fingerprint of the control plane CA cert (format: sha256:<hex>)")
+	enrollCmd.Flags().BoolVar(&enrollInsecure, "insecure", false,
+		"direct mode only: enroll without a CA fingerprint, skipping server certificate verification (NOT recommended)")
 	enrollCmd.Flags().StringVar(&enrollMode, "mode", "direct",
 		"connection mode: 'direct' for mTLS or 'tunnel' for Cloudflare Tunnel (JWT auth)")
 	rootCmd.AddCommand(enrollCmd)

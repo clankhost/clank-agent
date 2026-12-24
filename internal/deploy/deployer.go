@@ -222,7 +222,11 @@ type DeployOpts struct {
 	ContainerCommand []string             // Docker CMD override from the API
 	CompanionSlugs   []string             // Companion service slugs to wait for before starting
 	RegistryAuth     *docker.RegistryAuth // Auth for registry pulls (ADR-006)
-	OnLog            func(string)         // Optional: streams deploy log lines to UI
+	// Private marks a service that must not be reachable through the agent's
+	// Traefik unless a domain or endpoint is configured. The control plane can
+	// also set it with the __CLANK_PRIVATE control env var.
+	Private bool
+	OnLog   func(string) // Optional: streams deploy log lines to UI
 }
 
 // HealthConfig mirrors the proto HealthCheckConfig.
@@ -599,10 +603,26 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	result := &DeployResult{EffectivePort: opts.Port}
 	onProgress("deploying", "Starting deployment...", "", "")
 
-	// Extract internal control env vars (__CLANK_REPLICAS, __CLANK_SERVICE_ID)
-	// and strip all __CLANK_* keys so they never leak into runtime containers.
+	// Extract internal control env vars (__CLANK_REPLICAS, __CLANK_SERVICE_ID,
+	// __CLANK_PRIVATE) and strip all __CLANK_* keys so they never leak into
+	// runtime containers.
+	private := opts.Private || controlEnvBool(opts.Env, "__CLANK_PRIVATE")
 	replicas, serviceID, cleanEnv := extractControlEnvAndSanitize(opts.Env)
 	opts.Env = cleanEnv
+
+	// Validate control-plane inputs that end up in probe URLs, Traefik rules
+	// and volume mounts before anything is pulled, created or mounted.
+	healthPath, err := normalizeHealthCheckPath(opts.HealthConfig.Path)
+	if err != nil {
+		return result, fmt.Errorf("invalid health check path: %w", err)
+	}
+	opts.HealthConfig.Path = healthPath
+	opts.Endpoints = sanitizeEndpoints(opts.Endpoints, opts.OnLog)
+	for _, v := range opts.Volumes {
+		if err := docker.ValidateVolumeName(v.Name); err != nil {
+			return result, err
+		}
+	}
 
 	// Determine which network to start the container on.
 	primaryNetwork := opts.ProjectNetwork
@@ -729,15 +749,35 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 	// isHTTP defaults to true (assume HTTP until probing proves otherwise).
 	isHTTP := true
 	labels := generateTraefikLabelsWithNamespace(ns, opts.DeploymentID, opts.ServiceSlug, opts.Domains, effectivePort, opts.Endpoints, opts.LANIPs, isHTTP, opts.HealthConfig.Path)
+	if private && !hasRoutableHost(opts.Domains, opts.Endpoints) {
+		// No domain or endpoint: don't publish the default sslip.io/localhost
+		// routes for a private service.
+		log.Printf("Service %s is private with no domain or endpoint — Traefik routing disabled", opts.ServiceSlug)
+		disableTraefikRouting(labels)
+	}
 
 	// Tell Traefik which network to use for reaching this container and tag
 	// service/project ownership labels for project-scoped container sweeps.
 	if opts.ProjectNetwork != "" {
-		labels["traefik.docker.network"] = opts.ProjectNetwork
+		if labels["traefik.enable"] == "true" {
+			labels["traefik.docker.network"] = opts.ProjectNetwork
+		}
 		labels["clank.project_network"] = opts.ProjectNetwork
 	}
 	if serviceID != "" {
 		labels["clank.service_id"] = serviceID
+	}
+
+	// The image's own traefik.*/clank.* LABELs are overridden at container
+	// creation (docker.Manager.RunContainer); tell the user when that happens.
+	if imageMeta != nil {
+		if inherited := docker.InheritedReservedLabels(imageMeta.Labels, labels); len(inherited) > 0 {
+			msg := fmt.Sprintf("Ignoring %d traefik/clank label(s) set by the image (%s); routing is controlled by Clank only", len(inherited), strings.Join(inherited, ", "))
+			log.Print(msg)
+			if opts.OnLog != nil {
+				opts.OnLog(msg)
+			}
+		}
 	}
 
 	// Container name
@@ -1625,7 +1665,10 @@ func (d *Deployer) checkReplicaHTTPHealth(
 		}
 	}
 
-	healthURL := fmt.Sprintf("http://%s:%d%s", ip, port, hc.Path)
+	healthURL, err := buildHealthURL(ip, port, hc.Path)
+	if err != nil {
+		return 0, err
+	}
 	for attempt := 1; attempt <= hc.Retries; attempt++ {
 		if onLog != nil {
 			onLog(fmt.Sprintf("Health check %s (%s) attempt %d/%d...", hc.Path, containerName, attempt, hc.Retries))
@@ -1715,7 +1758,10 @@ func (d *Deployer) runHTTPHealthChecks(
 		}
 	}
 
-	healthURL := fmt.Sprintf("http://%s:%d%s", ip, port, hc.Path)
+	healthURL, err := buildHealthURL(ip, port, hc.Path)
+	if err != nil {
+		return result, 0, err
+	}
 
 	for attempt := 1; attempt <= hc.Retries; attempt++ {
 		if onLog != nil {
@@ -1778,6 +1824,9 @@ func selectTraefikProbeTarget(opts DeployOpts, healthPath string) (string, strin
 		case "private_tailscale_https":
 			path := healthPath
 			if ep.PathPrefix != "" {
+				if !validTailscalePathPrefix(ep.PathPrefix) {
+					continue
+				}
 				path = strings.TrimSuffix(ep.PathPrefix, "/") + healthPath
 			}
 			return h, path
@@ -1917,7 +1966,10 @@ func autoDetectHealthPath(ip string, port int) string {
 		},
 	}
 	for _, path := range paths {
-		url := fmt.Sprintf("http://%s:%d%s", ip, port, path)
+		url, err := buildHealthURL(ip, port, path)
+		if err != nil {
+			continue
+		}
 		resp, err := client.Get(url)
 		if err != nil {
 			continue
@@ -2107,6 +2159,10 @@ func generateEndpointLabelsWithNamespace(labels map[string]string, ns string, po
 			labels[fmt.Sprintf("traefik.http.routers.%s.service", routerBase)] = svcName
 
 		case "private_tailscale_https":
+			if ep.PathPrefix != "" && !validTailscalePathPrefix(ep.PathPrefix) {
+				log.Printf("Rejected unsafe path prefix for endpoint %s: %q", ep.EndpointID, ep.PathPrefix)
+				continue
+			}
 			rule := fmt.Sprintf("Host(`%s`)", hostname)
 			if ep.PathPrefix != "" {
 				rule = fmt.Sprintf("Host(`%s`) && PathPrefix(`%s`)", hostname, ep.PathPrefix)

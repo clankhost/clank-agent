@@ -16,6 +16,7 @@ type singletonDaemon struct {
 	mu          sync.Mutex
 	calls       []string
 	cmd         []string // command of the running container
+	env         []string // environment of the running container
 	imageID     string   // image of the running container
 	localImage  string   // image ID available locally before the pull, if any
 	pulledImage string   // image ID after a successful pull; empty = registry down
@@ -42,7 +43,7 @@ func (d *singletonDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"Id": "old", "Image": d.imageID, "State": map[string]any{"Running": true},
-			"Config": map[string]any{"Cmd": d.cmd},
+			"Config": map[string]any{"Cmd": d.cmd, "Env": d.env},
 		})
 	case strings.HasSuffix(path, "/images/create"):
 		d.calls = append(d.calls, "pull")
@@ -135,7 +136,7 @@ func TestEnsureCloudflaredKeepsWorkingTunnel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			daemon := &singletonDaemon{cmd: cloudflaredCmd(tc.runningToken), imageID: "v1", pulledImage: tc.pulled}
+			daemon := &singletonDaemon{cmd: cloudflaredCmd, env: cloudflaredEnv(tc.runningToken), imageID: "v1", pulledImage: tc.pulled}
 			err := newTestDockerManager(t, daemon).EnsureCloudflared(context.Background(), "tok")
 			if (err != nil) != tc.wantErr || !slices.Equal(daemon.calls, tc.want) {
 				t.Fatalf("err=%v calls=%v, want error=%v calls=%v", err, daemon.calls, tc.wantErr, tc.want)

@@ -138,15 +138,21 @@ func (b *Builder) BuildFromSource(ctx context.Context, opts BuildOpts) (*BuildRe
 	}
 	dockerfilePath = cleanRelDockerfile
 
-	if _, err := os.Stat(fullPath); err == nil {
+	// The repository is untrusted: a symlinked Dockerfile (or directory on its
+	// path) would make `docker build -f` read host files such as the agent's
+	// private key into the build log, or make us write through it.
+	dockerfileExists, err := inspectRepoPath(cloneDir, dockerfilePath)
+	if err != nil {
+		logLine(fmt.Sprintf("Rejected Dockerfile path: %v", err))
+		return nil, err
+	}
+
+	if dockerfileExists {
 		// Repo has its own Dockerfile — use it (always takes priority)
 		logLine("Using Dockerfile from repository")
 	} else if opts.GeneratedDockerfile != "" {
 		// Platform sent a generated Dockerfile via proto
-		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-			return nil, fmt.Errorf("creating Dockerfile directory: %w", err)
-		}
-		if err := os.WriteFile(fullPath, []byte(opts.GeneratedDockerfile), 0o644); err != nil {
+		if err := writeRepoFile(cloneDir, dockerfilePath, []byte(opts.GeneratedDockerfile)); err != nil {
 			return nil, fmt.Errorf("writing generated Dockerfile: %w", err)
 		}
 		logLine("Using platform-generated Dockerfile")
@@ -526,4 +532,78 @@ func resolveSafeDockerfilePath(cloneDir, dockerfilePath string) (fullPath string
 		return "", "", fmt.Errorf("invalid dockerfile path %q: escapes repository root", dockerfilePath)
 	}
 	return absTarget, filepath.ToSlash(rel), nil
+}
+
+// inspectRepoPath checks relPath (slash-separated, already confined lexically
+// to cloneDir) without following symlinks. Every existing parent component
+// must be a real directory and the target, if present, a regular file.
+// Symlinks are rejected outright, whether dangling or pointing at a file or a
+// directory, inside the repository or out of it. It reports whether the
+// target exists.
+func inspectRepoPath(cloneDir, relPath string) (bool, error) {
+	parts := strings.Split(filepath.ToSlash(relPath), "/")
+	current := cloneDir
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false, fmt.Errorf("invalid repository path %q", relPath)
+		}
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("checking %q: %w", relPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("repository path %q contains a symlink (%s); symlinks are not allowed for build files", relPath, strings.Join(parts[:i+1], "/"))
+		}
+		last := i == len(parts)-1
+		if !last && !info.IsDir() {
+			return false, fmt.Errorf("repository path %q: %s is not a directory", relPath, strings.Join(parts[:i+1], "/"))
+		}
+		if last && !info.Mode().IsRegular() {
+			return false, fmt.Errorf("repository path %q is not a regular file", relPath)
+		}
+	}
+	return true, nil
+}
+
+// writeRepoFile creates relPath inside cloneDir with content. It goes through
+// an os.Root so no path component can resolve outside cloneDir, re-checks the
+// path for symlinks, and creates the file exclusively, so it never writes
+// through a pre-existing file or symlink planted by the repository.
+func writeRepoFile(cloneDir, relPath string, content []byte) error {
+	if exists, err := inspectRepoPath(cloneDir, relPath); err != nil {
+		return err
+	} else if exists {
+		return fmt.Errorf("refusing to overwrite existing repository file %q", relPath)
+	}
+
+	root, err := os.OpenRoot(cloneDir)
+	if err != nil {
+		return fmt.Errorf("opening clone directory: %w", err)
+	}
+	defer root.Close()
+
+	rel := filepath.FromSlash(relPath)
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("creating directory for %q: %w", relPath, err)
+		}
+		// MkdirAll follows existing symlinks; make sure none was introduced.
+		if _, err := inspectRepoPath(cloneDir, relPath); err != nil {
+			return err
+		}
+	}
+
+	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return fmt.Errorf("creating %q: %w", relPath, err)
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("writing %q: %w", relPath, err)
+	}
+	return f.Close()
 }
