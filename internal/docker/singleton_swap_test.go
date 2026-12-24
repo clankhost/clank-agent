@@ -24,6 +24,7 @@ type singletonDaemon struct {
 	pulledImage string   // image ID after a successful pull; empty = registry down
 	inspectFail bool
 	onStop      func()
+	createdCfg  map[string]any // last JSON body sent to /containers/create
 }
 
 func (d *singletonDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +72,10 @@ func (d *singletonDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case strings.HasSuffix(path, "/containers/create"):
 		d.calls = append(d.calls, "create")
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			d.createdCfg = body
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"Id":"new"}`))
 	case strings.HasSuffix(path, "/containers/new/start"):
@@ -187,5 +192,76 @@ func TestCloudflaredNamedEnsureAndRemoveAreSynchronized(t *testing.T) {
 
 	if maxConcurrent.Load() > 1 {
 		t.Fatalf("concurrent cloudflared named ops overlapped (max=%d), want 1", maxConcurrent.Load())
+	}
+}
+
+func TestCloudflaredImageIsPinned(t *testing.T) {
+	if strings.HasSuffix(cloudflaredImage, ":latest") || !strings.Contains(cloudflaredImage, ":") {
+		t.Fatalf("cloudflaredImage = %q, must be pinned to a specific version tag", cloudflaredImage)
+	}
+}
+
+func TestEnsureCloudflaredNamedDetectsTokenAndArgvDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cmd         []string
+		env         []string
+		pulled      string
+		inspectFail bool
+		want        []string
+		wantErr     bool
+	}{
+		{"same token and image", cloudflaredCmd, cloudflaredEnv("tok"), "v1", false, []string{"pull"}, false},
+		{"same token, registry down", cloudflaredCmd, cloudflaredEnv("tok"), "", false, []string{"pull"}, false},
+		{"same token, newer image", cloudflaredCmd, cloudflaredEnv("tok"), "v2", false, swapped, false},
+		{"token changed", cloudflaredCmd, cloudflaredEnv("old-tok"), "v1", false, swapped, false},
+		{"legacy --token argv", []string{"tunnel", "--no-autoupdate", "run", "--token", "tok"}, nil, "v1", false, swapped, false},
+		{"token changed, registry down", cloudflaredCmd, cloudflaredEnv("old-tok"), "", false, []string{"pull"}, true},
+		{"inspect error", cloudflaredCmd, cloudflaredEnv("tok"), "v1", true, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			daemon := &singletonDaemon{
+				cmd:         tc.cmd,
+				env:         tc.env,
+				imageID:     "v1",
+				pulledImage: tc.pulled,
+				inspectFail: tc.inspectFail,
+			}
+			err := newTestDockerManager(t, daemon).EnsureCloudflaredNamed(context.Background(), "clank-cftunnel-abc", "tok")
+			if (err != nil) != tc.wantErr || !slices.Equal(daemon.calls, tc.want) {
+				t.Fatalf("err=%v calls=%v, want error=%v calls=%v", err, daemon.calls, tc.wantErr, tc.want)
+			}
+			if slices.Equal(tc.want, swapped) {
+				hc, ok := daemon.createdCfg["Healthcheck"].(map[string]any)
+				if !ok || hc == nil {
+					t.Fatalf("expected Healthcheck in created container config, got %#v", daemon.createdCfg["Healthcheck"])
+				}
+				testCmd, _ := hc["Test"].([]any)
+				if len(testCmd) < 2 || testCmd[0] != "CMD" || testCmd[1] != "cloudflared" {
+					t.Fatalf("unexpected Healthcheck.Test = %#v", testCmd)
+				}
+			}
+		})
+	}
+}
+
+func TestEnsureCloudflaredSetsHealthcheck(t *testing.T) {
+	daemon := &singletonDaemon{
+		cmd:         cloudflaredCmd,
+		env:         cloudflaredEnv("old-tok"),
+		imageID:     "v1",
+		pulledImage: "v1",
+	}
+	if err := newTestDockerManager(t, daemon).EnsureCloudflared(context.Background(), "tok"); err != nil {
+		t.Fatalf("EnsureCloudflared: %v", err)
+	}
+	hc, ok := daemon.createdCfg["Healthcheck"].(map[string]any)
+	if !ok || hc == nil {
+		t.Fatalf("expected Healthcheck in created container config, got %#v", daemon.createdCfg["Healthcheck"])
+	}
+	testCmd, _ := hc["Test"].([]any)
+	if len(testCmd) < 2 || testCmd[0] != "CMD" || testCmd[1] != "cloudflared" {
+		t.Fatalf("unexpected Healthcheck.Test = %#v", testCmd)
 	}
 }
