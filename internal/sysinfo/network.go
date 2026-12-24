@@ -9,7 +9,19 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+)
+
+var (
+	slowNetMu             sync.Mutex
+	cachedPublicIP        string
+	cachedTailscaleIP     string
+	cachedTailscaleHost   string
+	cachedTailscaleCLI    bool
+	slowNetAt             time.Time
+	detectPublicIPFn      = detectPublicIPUncached
+	detectTailscaleFn     = detectTailscaleUncached
 )
 
 // NetworkInfo holds discovered network addresses.
@@ -41,12 +53,38 @@ func (n NetworkInfo) TraefikBindIPs() []string {
 }
 
 // CollectNetworkInfo enumerates LAN IPs, detects public IP, and detects Tailscale.
+// Local interface enumeration runs on every call; slow external/CLI probes
+// (PublicIP and Tailscale) are cached with a 10-minute TTL.
 func CollectNetworkInfo() NetworkInfo {
 	info := NetworkInfo{}
 	info.LANIPs, info.PublicInterfaceIPs = collectInterfaceIPs()
-	info.PublicIP = detectPublicIP()
-	info.TailscaleIP, info.TailscaleHostname, info.TailscaleCLIAvailable = detectTailscale()
+	info.PublicIP, info.TailscaleIP, info.TailscaleHostname, info.TailscaleCLIAvailable = cachedSlowNetworkInfo()
 	return info
+}
+
+func cachedSlowNetworkInfo() (publicIP, tsIP, tsHost string, tsCLI bool) {
+	slowNetMu.Lock()
+	if !slowNetAt.IsZero() && nowFunc().Sub(slowNetAt) < slowInfoCacheTTL {
+		publicIP = cachedPublicIP
+		tsIP = cachedTailscaleIP
+		tsHost = cachedTailscaleHost
+		tsCLI = cachedTailscaleCLI
+		slowNetMu.Unlock()
+		return
+	}
+	slowNetMu.Unlock()
+
+	publicIP = detectPublicIPFn()
+	tsIP, tsHost, tsCLI = detectTailscaleFn()
+
+	slowNetMu.Lock()
+	cachedPublicIP = publicIP
+	cachedTailscaleIP = tsIP
+	cachedTailscaleHost = tsHost
+	cachedTailscaleCLI = tsCLI
+	slowNetAt = nowFunc()
+	slowNetMu.Unlock()
+	return
 }
 
 // collectInterfaceIPs returns the private and public IPv4 addresses of this
@@ -131,7 +169,7 @@ func isPrivateIP(ip net.IP) bool {
 // detectPublicIP queries an external service to discover the host's
 // public IPv4 address. Returns "" on any failure (timeout, no internet, etc).
 // Uses a short timeout to avoid blocking heartbeats on slow networks.
-func detectPublicIP() string {
+func detectPublicIPUncached() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ipify.org", nil)
@@ -171,7 +209,7 @@ type tailscaleStatus struct {
 // and if so runs `tailscale status --json` to extract the node's
 // first IP and DNS name. The cliAvailable flag distinguishes "not
 // installed" from "installed but disconnected".
-func detectTailscale() (ip, hostname string, cliAvailable bool) {
+func detectTailscaleUncached() (ip, hostname string, cliAvailable bool) {
 	if _, err := exec.LookPath("tailscale"); err != nil {
 		return "", "", false
 	}

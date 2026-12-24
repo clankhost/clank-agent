@@ -162,7 +162,36 @@ type DockerClient interface {
 	VolumeExists(ctx context.Context, name string) (bool, error)
 }
 
-var _ DockerClient = (*docker.Manager)(nil)
+type serviceImagePruner interface {
+	PruneServiceImages(ctx context.Context, slug string, keep int) (int, error)
+}
+
+var (
+	_ DockerClient       = (*docker.Manager)(nil)
+	_ serviceImagePruner = (*docker.Manager)(nil)
+)
+
+const (
+	defaultKeepServiceImages = 3
+	imagePruneTimeout        = 30 * time.Second
+)
+
+// pruneOldServiceImages removes old locally-built clank-<slug>:* images after
+// a successful cutover, keeping the most recent defaultKeepServiceImages tags.
+func (d *Deployer) pruneOldServiceImages(ctx context.Context, slug string) {
+	if slug == "" {
+		return
+	}
+	pruner, ok := d.docker.(serviceImagePruner)
+	if !ok {
+		return
+	}
+	pruneCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), imagePruneTimeout)
+	defer cancel()
+	if _, err := pruner.PruneServiceImages(pruneCtx, slug, defaultKeepServiceImages); err != nil {
+		log.Printf("Warning: failed to prune old images for %s: %v", slug, err)
+	}
+}
 
 // Deployer handles container deployment on the agent host.
 type Deployer struct {
@@ -956,10 +985,13 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			discard()
 		}
 	}()
-	// promote keeps the new container and removes every other one.
+	// promote keeps the new container, removes every other one, and prunes
+	// excess local build images for this service.
 	promote := func() int {
 		settled = true
-		return d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+		cleaned := d.sweepStaleContainers(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, containerID)
+		d.pruneOldServiceImages(ctx, opts.ServiceSlug)
+		return cleaned
 	}
 
 	if opts.ProjectNetwork != "" {
@@ -1624,6 +1656,7 @@ func (d *Deployer) deployMultiReplica(
 	if cleaned := d.sweepStaleContainersExcept(ctx, opts.ServiceSlug, serviceID, opts.ProjectNetwork, keepIDs); cleaned > 0 {
 		onProgress("deploying", "Traffic switched to new version", "", "")
 	}
+	d.pruneOldServiceImages(ctx, opts.ServiceSlug)
 
 	// Reconcile Traefik ACME + network attachment and wait for route readiness.
 	traefikProbePath := healthPath

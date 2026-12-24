@@ -159,8 +159,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.logCollector.Run(ctx)
 	go a.metCollector.Run(ctx)
 
-	// Start periodic network pruning to prevent address pool exhaustion
+	// Start periodic network and BuildKit cache pruning
 	go a.runNetworkPruner(ctx)
+	go a.runBuildCachePruner(ctx)
 
 	wait := reconnectBaseWait
 	quiet := false // first connection always logs
@@ -436,7 +437,7 @@ func (a *Agent) sendHeartbeats(ctx context.Context, stream grpcclient.ConnectStr
 	defer ticker.Stop()
 
 	// Send initial heartbeat immediately
-	info, containers := a.collectInfo()
+	info, containers := a.collectInfo(ctx)
 	if err := grpcclient.SendHeartbeat(stream, info, containers); err != nil {
 		return fmt.Errorf("sending heartbeat: %w", err)
 	}
@@ -452,7 +453,7 @@ func (a *Agent) sendHeartbeats(ctx context.Context, stream grpcclient.ConnectStr
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			info, containers := a.collectInfo()
+			info, containers := a.collectInfo(ctx)
 			if err := grpcclient.SendHeartbeat(stream, info, containers); err != nil {
 				return fmt.Errorf("sending heartbeat: %w", err)
 			}
@@ -490,13 +491,16 @@ func (a *Agent) confirmUpdateWhenHealthy(ctx context.Context) {
 	}
 }
 
-func (a *Agent) collectInfo() (*sysinfo.Info, []sysinfo.ContainerStatus) {
+func (a *Agent) collectInfo(ctx context.Context) (*sysinfo.Info, []sysinfo.ContainerStatus) {
 	info := sysinfo.Collect()
 	info.AgentVersion = a.agentVersion
 
-	// Collect managed container statuses for heartbeat
+	// Collect managed container statuses for heartbeat with a bounded timeout
+	// so a slow Docker daemon never stalls the heartbeat loop.
 	var statuses []sysinfo.ContainerStatus
-	managed, err := a.dockerMgr.ListManagedContainers(context.Background())
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	managed, err := a.dockerMgr.ListManagedContainers(listCtx)
 	if err == nil {
 		for _, c := range managed {
 			statuses = append(statuses, sysinfo.ContainerStatus{
@@ -511,7 +515,54 @@ func (a *Agent) collectInfo() (*sysinfo.Info, []sysinfo.ContainerStatus) {
 	return info, statuses
 }
 
-const networkPruneInterval = 30 * time.Minute
+const (
+	networkPruneInterval    = 30 * time.Minute
+	buildCachePruneInterval = 6 * time.Hour
+	buildCacheKeepBytes     = 4 * 1024 * 1024 * 1024 // 4 GiB
+	buildCachePruneTimeout  = 2 * time.Minute
+)
+
+// runBuildCachePruner periodically prunes unused BuildKit cache entries so
+// build cache cannot grow unbounded on long-lived hosts. Skips ticks while
+// any build is active.
+func (a *Agent) runBuildCachePruner(ctx context.Context) {
+	// Let startup deploys settle before the first prune.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(5 * time.Minute):
+	}
+	a.pruneBuildCacheIfIdle(ctx)
+
+	ticker := time.NewTicker(buildCachePruneInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.pruneBuildCacheIfIdle(ctx)
+		}
+	}
+}
+
+func (a *Agent) pruneBuildCacheIfIdle(ctx context.Context) {
+	if a.handler != nil && a.handler.HasActiveBuilds() {
+		log.Printf("[buildcache-prune] Skipping prune while build is active")
+		return
+	}
+	pruneCtx, cancel := context.WithTimeout(ctx, buildCachePruneTimeout)
+	defer cancel()
+	reclaimed, err := a.dockerMgr.PruneBuildCache(pruneCtx, buildCacheKeepBytes)
+	if err != nil {
+		log.Printf("[buildcache-prune] Failed to prune build cache: %v", err)
+		return
+	}
+	if reclaimed > 0 {
+		log.Printf("[buildcache-prune] Reclaimed %d bytes of BuildKit cache", reclaimed)
+	}
+}
 
 // runNetworkPruner periodically removes empty clank-project-* networks
 // to prevent Docker address pool exhaustion.

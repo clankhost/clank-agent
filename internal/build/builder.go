@@ -433,13 +433,17 @@ func isBuildKitUnavailableError(err error) bool {
 		strings.Contains(msg, "is not a docker command")
 }
 
-// lineLogWriter streams line-delimited output from stdout/stderr to onLog
-// without bufio.Scanner's 64KB token limit.
+const maxLineLogBufferBytes = 64 * 1024
+
+// lineLogWriter streams line-delimited output from stdout/stderr to onLog,
+// capping buffered newline-free lines at maxLineLogBufferBytes to prevent
+// unbounded memory growth.
 type lineLogWriter struct {
-	mu       sync.Mutex
-	onLog    func(string)
-	buf      bytes.Buffer
-	lastLine string
+	mu        sync.Mutex
+	onLog     func(string)
+	buf       bytes.Buffer
+	truncated bool
+	lastLine  string
 }
 
 func newLineLogWriter(onLog func(string)) *lineLogWriter {
@@ -450,37 +454,56 @@ func (w *lineLogWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.buf.Write(p)
-	for {
-		data := w.buf.Bytes()
-		idx := bytes.IndexAny(data, "\r\n")
-		if idx < 0 {
-			break
+	total := len(p)
+	for len(p) > 0 {
+		if idx := bytes.IndexAny(p, "\r\n"); idx >= 0 {
+			w.appendCappedLocked(p[:idx])
+			w.emitBufferedLocked()
+			p = p[idx+1:]
+			continue
 		}
-		line := strings.TrimSpace(string(data[:idx]))
-		w.buf.Next(idx + 1)
-		if line != "" {
-			w.lastLine = line
-			if w.onLog != nil {
-				w.onLog(line)
-			}
-		}
+		w.appendCappedLocked(p)
+		break
 	}
-	return len(p), nil
+	return total, nil
 }
 
-func (w *lineLogWriter) Flush() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+func (w *lineLogWriter) appendCappedLocked(chunk []byte) {
+	remaining := maxLineLogBufferBytes - w.buf.Len()
+	if remaining <= 0 {
+		if len(chunk) > 0 {
+			w.truncated = true
+		}
+		return
+	}
+	if len(chunk) > remaining {
+		w.buf.Write(chunk[:remaining])
+		w.truncated = true
+		return
+	}
+	w.buf.Write(chunk)
+}
 
+func (w *lineLogWriter) emitBufferedLocked() {
 	line := strings.TrimSpace(w.buf.String())
+	wasTruncated := w.truncated
 	w.buf.Reset()
+	w.truncated = false
 	if line != "" {
+		if wasTruncated {
+			line += " [truncated]"
+		}
 		w.lastLine = line
 		if w.onLog != nil {
 			w.onLog(line)
 		}
 	}
+}
+
+func (w *lineLogWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.emitBufferedLocked()
 }
 
 func (w *lineLogWriter) LastLine() string {

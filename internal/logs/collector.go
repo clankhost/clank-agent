@@ -1,7 +1,6 @@
 package logs
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -9,6 +8,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -28,9 +28,31 @@ type tailerHandle struct {
 }
 
 // logPosition tracks how far a container's logs have been shipped.
+// next is stored as UnixNano in an atomic.Int64 so advance() is lock-free on
+// the hot log-ingestion path.
 type logPosition struct {
-	next    time.Time // where the next tailer starts reading
-	drained bool      // container stopped and its remaining logs were read
+	next    atomic.Int64 // UnixNano where the next tailer starts reading
+	drained bool         // container stopped and its remaining logs were read
+}
+
+func (p *logPosition) advance(t time.Time) {
+	if p == nil {
+		return
+	}
+	want := t.Add(time.Nanosecond).UnixNano() // Docker's "since" is inclusive
+	for {
+		cur := p.next.Load()
+		if want <= cur {
+			return
+		}
+		if p.next.CompareAndSwap(cur, want) {
+			return
+		}
+	}
+}
+
+func (p *logPosition) nextTime() time.Time {
+	return time.Unix(0, p.next.Load())
 }
 
 func shortID(s string, n int) string {
@@ -53,7 +75,7 @@ type Collector struct {
 	outCh   chan *clankv1.LogEntry
 	tailers map[string]*tailerHandle // containerID -> handle
 	mu      sync.Mutex
-	dropped int64
+	dropped atomic.Int64
 
 	// startedAt bounds how far back a first tail reads: logs of containers that
 	// were already running when the agent started were shipped by its previous run.
@@ -89,9 +111,7 @@ func (c *Collector) Inject(entry *clankv1.LogEntry) {
 	select {
 	case c.outCh <- entry:
 	default:
-		c.mu.Lock()
-		c.dropped++
-		c.mu.Unlock()
+		c.dropped.Add(1)
 	}
 }
 
@@ -118,12 +138,9 @@ func (c *Collector) Run(ctx context.Context) {
 		case <-ticker.C:
 			c.reconcile(ctx)
 		case <-dropTicker.C:
-			c.mu.Lock()
-			if c.dropped > 0 {
-				log.Printf("[logs] Dropped %d log lines due to backpressure", c.dropped)
-				c.dropped = 0
+			if n := c.dropped.Swap(0); n > 0 {
+				log.Printf("[logs] Dropped %d log lines due to backpressure", n)
 			}
-			c.mu.Unlock()
 		}
 	}
 }
@@ -156,7 +173,8 @@ func (c *Collector) reconcile(ctx context.Context) {
 	for id, ci := range current {
 		pos := c.positions[id]
 		if pos == nil {
-			pos = &logPosition{next: c.startedAt}
+			pos = &logPosition{}
+			pos.next.Store(c.startedAt.UnixNano())
 			c.positions[id] = pos
 		}
 		if ci.State == "running" {
@@ -187,20 +205,23 @@ func (c *Collector) reconcile(ctx context.Context) {
 
 // position returns the time from which containerID's logs are still unshipped.
 func (c *Collector) position(containerID string) time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if pos := c.positions[containerID]; pos != nil {
-		return pos.next
+	if pos := c.getPosition(containerID); pos != nil {
+		return pos.nextTime()
 	}
 	return c.startedAt
 }
 
+func (c *Collector) getPosition(containerID string) *logPosition {
+	c.mu.Lock()
+	pos := c.positions[containerID]
+	c.mu.Unlock()
+	return pos
+}
+
 // advance records that containerID's logs were read up to and including t.
 func (c *Collector) advance(containerID string, t time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if pos := c.positions[containerID]; pos != nil && !t.Before(pos.next) {
-		pos.next = t.Add(time.Nanosecond) // Docker's "since" is inclusive
+	if pos := c.getPosition(containerID); pos != nil {
+		pos.advance(t)
 	}
 }
 
@@ -245,14 +266,19 @@ func (c *Collector) consumeLogStream(ctx context.Context, ci docker.ContainerInf
 	// [8-byte header][payload]
 	// Header: [stream_type(1), 0, 0, 0, size(4 big-endian)]
 	// stream_type: 1=stdout, 2=stderr
-	hdr := make([]byte, 8)
+	var hdr [8]byte
+	// Reusable per-tailer frame buffer avoids allocating a fresh slice and
+	// 64 KiB bufio.Scanner buffer on every Docker log frame.
+	payloadBuf := make([]byte, 0, 4096)
+	pos := c.getPosition(ci.ContainerID)
+
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
 		// Read the 8-byte header
-		_, err := io.ReadFull(reader, hdr)
+		_, err := io.ReadFull(reader, hdr[:])
 		if err != nil {
 			if ctx.Err() != nil || err == io.EOF {
 				return
@@ -272,13 +298,18 @@ func (c *Collector) consumeLogStream(ctx context.Context, ci docker.ContainerInf
 		}
 		if size > maxLogFrameSize {
 			log.Printf("[logs] Dropping oversized log frame (%d bytes > %d) for %s (possibly TTY stream)", size, maxLogFrameSize, ci.Name)
-			c.advance(ci.ContainerID, time.Now()) // don't trip over it again on reattach
+			if pos != nil {
+				pos.advance(time.Now()) // don't trip over it again on reattach
+			}
 			return
 		}
 
-		// Read the payload
-		payload := make([]byte, size)
-		_, err = io.ReadFull(reader, payload)
+		if cap(payloadBuf) < int(size) {
+			payloadBuf = make([]byte, size)
+		} else {
+			payloadBuf = payloadBuf[:size]
+		}
+		_, err = io.ReadFull(reader, payloadBuf)
 		if err != nil {
 			if ctx.Err() != nil || err == io.EOF {
 				return
@@ -287,17 +318,30 @@ func (c *Collector) consumeLogStream(ctx context.Context, ci docker.ContainerInf
 			return
 		}
 
-		// Parse lines from payload (may contain multiple lines)
-		scanner := bufio.NewScanner(bytes.NewReader(payload))
-		scanner.Buffer(make([]byte, 0, 64*1024), maxLogFrameSize)
-		for scanner.Scan() {
-			line := sanitizeUTF8(scanner.Text())
-			if line == "" {
+		// Parse lines directly from payloadBuf without allocating a bufio.Scanner.
+		rem := payloadBuf
+		for len(rem) > 0 {
+			var rawLine []byte
+			if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
+				rawLine = rem[:idx]
+				rem = rem[idx+1:]
+			} else {
+				rawLine = rem
+				rem = nil
+			}
+			if len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\r' {
+				rawLine = rawLine[:len(rawLine)-1]
+			}
+			if len(rawLine) == 0 {
 				continue
 			}
+
+			line := sanitizeUTF8(string(rawLine))
 			writtenAt, ok := lineTimestamp(line)
 			if ok {
-				c.advance(ci.ContainerID, writtenAt)
+				if pos != nil {
+					pos.advance(writtenAt)
+				}
 			} else {
 				writtenAt = time.Now()
 			}
@@ -314,13 +358,8 @@ func (c *Collector) consumeLogStream(ctx context.Context, ci docker.ContainerInf
 			select {
 			case c.outCh <- entry:
 			default:
-				c.mu.Lock()
-				c.dropped++
-				c.mu.Unlock()
+				c.dropped.Add(1)
 			}
-		}
-		if err := scanner.Err(); err != nil {
-			log.Printf("[logs] Error scanning log payload for %s: %v", ci.Name, err)
 		}
 	}
 }

@@ -218,18 +218,19 @@ func TestIsBuildKitUnavailableError(t *testing.T) {
 	}
 }
 
-func TestLineLogWriterStreamsLinesAndLongOutput(t *testing.T) {
+func TestLineLogWriterStreamsLinesAndCapsLongOutput(t *testing.T) {
 	var lines []string
 	w := newLineLogWriter(func(line string) { lines = append(lines, line) })
 
-	longPayload := strings.Repeat("x", 80*1024) // > 64KB bufio.Scanner limit
+	longPayload := strings.Repeat("x", 80*1024) // > 64KB cap
 	_, _ = w.Write([]byte("line one\r\n  line two  \n" + longPayload + "\ntrailing"))
 	w.Flush()
 
 	if len(lines) != 4 {
 		t.Fatalf("got %d lines, want 4", len(lines))
 	}
-	if lines[0] != "line one" || lines[1] != "line two" || lines[2] != longPayload || lines[3] != "trailing" {
+	wantTruncated := strings.Repeat("x", maxLineLogBufferBytes) + " [truncated]"
+	if lines[0] != "line one" || lines[1] != "line two" || lines[2] != wantTruncated || lines[3] != "trailing" {
 		t.Fatalf("unexpected streamed lines: [0]=%q [1]=%q len[2]=%d [3]=%q", lines[0], lines[1], len(lines[2]), lines[3])
 	}
 	if w.LastLine() != "trailing" {

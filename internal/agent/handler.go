@@ -122,6 +122,11 @@ func NewCommandHandler(dm *docker.Manager, b *build.Builder, d *deploy.Deployer,
 	return h
 }
 
+// HasActiveBuilds reports whether at least one Docker build slot is currently held.
+func (h *CommandHandler) HasActiveBuilds() bool {
+	return h != nil && len(h.buildSem) > 0
+}
+
 // SetPTYSender configures the callback used to emit PtyOutput messages.
 func (h *CommandHandler) SetPTYSender(send func(*clankv1.PtyOutput)) {
 	if h.ptyMgr == nil {

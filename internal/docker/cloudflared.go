@@ -107,6 +107,7 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 	hostConfig := &container.HostConfig{
 		NetworkMode:   "host",
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+		LogConfig:     defaultLogConfig(),
 	}
 
 	resp, err := m.cli.ContainerCreate(ctx, config, hostConfig, nil, nil, cloudflaredContainerName)
@@ -170,6 +171,7 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 	hostConfig := &container.HostConfig{
 		NetworkMode:   "host",
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+		LogConfig:     defaultLogConfig(),
 	}
 
 	resp, err := m.cli.ContainerCreate(ctx, config, hostConfig, nil, nil, name)

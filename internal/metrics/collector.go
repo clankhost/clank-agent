@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"runtime"
+	"sync"
 	"time"
 
 	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
@@ -18,9 +19,11 @@ import (
 )
 
 const (
-	collectInterval     = 60 * time.Second
-	diskUsageInterval   = 5 * time.Minute
-	channelSize         = 64
+	collectInterval   = 60 * time.Second
+	collectTimeout    = 45 * time.Second
+	statsWorkers      = 8
+	diskUsageInterval = 5 * time.Minute
+	channelSize       = 64
 )
 
 // dockerStats mirrors the JSON structure returned by Docker stats API.
@@ -76,15 +79,15 @@ func (c *Collector) Batches() <-chan *clankv1.MetricBatch {
 func (c *Collector) Run(ctx context.Context) {
 	log.Println("[metrics] Collector started")
 
+	// Decouple slow /system/df scans so they never stall the 60s stats tick.
+	go c.runDiskUsageLoop(ctx)
+
 	// Collect once immediately
 	c.collect(ctx)
 	c.collectHost(ctx)
-	c.collectDiskUsage(ctx)
 
 	ticker := time.NewTicker(collectInterval)
-	diskTicker := time.NewTicker(diskUsageInterval)
 	defer ticker.Stop()
-	defer diskTicker.Stop()
 
 	for {
 		select {
@@ -94,6 +97,20 @@ func (c *Collector) Run(ctx context.Context) {
 		case <-ticker.C:
 			c.collect(ctx)
 			c.collectHost(ctx)
+		}
+	}
+}
+
+func (c *Collector) runDiskUsageLoop(ctx context.Context) {
+	c.collectDiskUsage(ctx)
+
+	diskTicker := time.NewTicker(diskUsageInterval)
+	defer diskTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
 		case <-diskTicker.C:
 			c.collectDiskUsage(ctx)
 		}
@@ -101,61 +118,96 @@ func (c *Collector) Run(ctx context.Context) {
 }
 
 func (c *Collector) collect(ctx context.Context) {
-	containers, err := c.docker.ListManagedContainers(ctx)
+	collectCtx, cancel := context.WithTimeout(ctx, collectTimeout)
+	defer cancel()
+
+	containers, err := c.docker.ListManagedContainers(collectCtx)
 	if err != nil {
 		log.Printf("[metrics] Error listing containers: %v", err)
 		return
 	}
 
-	now := time.Now().UnixNano()
-	var metrics []*clankv1.Metric
-
+	var targets []docker.ContainerInfo
 	for _, ci := range containers {
 		if ci.State != "running" {
 			continue
 		}
-		deploymentID := ci.Labels["clank.deployment_id"]
-		if deploymentID == "" {
+		if ci.Labels["clank.deployment_id"] == "" {
 			continue
 		}
-		serviceSlug := ci.Labels["clank.service_slug"]
+		targets = append(targets, ci)
+	}
+	if len(targets) == 0 {
+		return
+	}
 
-		labels := map[string]string{
-			"deployment_id": deploymentID,
-			"service_slug":  serviceSlug,
-			"container_name": ci.Name,
-			"server_id":     c.serverID,
-		}
+	now := time.Now().UnixNano()
+	results := make([][]*clankv1.Metric, len(targets))
 
-		parsed, err := c.containerStats(ctx, ci.ContainerID)
-		if err != nil {
-			log.Printf("[metrics] Error reading stats for %s: %v", ci.Name, err)
-			continue
-		}
+	workers := statsWorkers
+	if len(targets) < workers {
+		workers = len(targets)
+	}
+	jobs := make(chan int, len(targets))
+	for i := range targets {
+		jobs <- i
+	}
+	close(jobs)
 
-		// CPU: cumulative usage in seconds (matches cAdvisor counter)
-		cpuSeconds := float64(parsed.CPUStats.CPUUsage.TotalUsage) / 1e9
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if collectCtx.Err() != nil {
+					return
+				}
+				ci := targets[idx]
+				parsed, err := c.containerStats(collectCtx, ci.ContainerID)
+				if err != nil {
+					log.Printf("[metrics] Error reading stats for %s: %v", ci.Name, err)
+					continue
+				}
 
-		// Memory: usage minus cache
-		memUsage := parsed.MemoryStats.Usage - parsed.MemoryStats.Stats.InactiveFile
-		if memUsage < 0 {
-			memUsage = parsed.MemoryStats.Usage
-		}
+				labels := map[string]string{
+					"deployment_id":  ci.Labels["clank.deployment_id"],
+					"service_slug":   ci.Labels["clank.service_slug"],
+					"container_name": ci.Name,
+					"server_id":      c.serverID,
+				}
 
-		// Network totals
-		var rxBytes, txBytes int64
-		for _, net := range parsed.Networks {
-			rxBytes += net.RxBytes
-			txBytes += net.TxBytes
-		}
+				// CPU: cumulative usage in seconds (matches cAdvisor counter)
+				cpuSeconds := float64(parsed.CPUStats.CPUUsage.TotalUsage) / 1e9
 
-		metrics = append(metrics,
-			&clankv1.Metric{Name: "container_cpu_usage_seconds_total", Value: cpuSeconds, TimestampNs: now, Labels: labels},
-			&clankv1.Metric{Name: "container_memory_usage_bytes", Value: float64(memUsage), TimestampNs: now, Labels: labels},
-			&clankv1.Metric{Name: "container_spec_memory_limit_bytes", Value: float64(parsed.MemoryStats.Limit), TimestampNs: now, Labels: labels},
-			&clankv1.Metric{Name: "container_network_receive_bytes_total", Value: float64(rxBytes), TimestampNs: now, Labels: labels},
-			&clankv1.Metric{Name: "container_network_transmit_bytes_total", Value: float64(txBytes), TimestampNs: now, Labels: labels},
-		)
+				// Memory: usage minus cache
+				memUsage := parsed.MemoryStats.Usage - parsed.MemoryStats.Stats.InactiveFile
+				if memUsage < 0 {
+					memUsage = parsed.MemoryStats.Usage
+				}
+
+				// Network totals
+				var rxBytes, txBytes int64
+				for _, net := range parsed.Networks {
+					rxBytes += net.RxBytes
+					txBytes += net.TxBytes
+				}
+
+				results[idx] = []*clankv1.Metric{
+					{Name: "container_cpu_usage_seconds_total", Value: cpuSeconds, TimestampNs: now, Labels: labels},
+					{Name: "container_memory_usage_bytes", Value: float64(memUsage), TimestampNs: now, Labels: labels},
+					{Name: "container_spec_memory_limit_bytes", Value: float64(parsed.MemoryStats.Limit), TimestampNs: now, Labels: labels},
+					{Name: "container_network_receive_bytes_total", Value: float64(rxBytes), TimestampNs: now, Labels: labels},
+					{Name: "container_network_transmit_bytes_total", Value: float64(txBytes), TimestampNs: now, Labels: labels},
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	metrics := make([]*clankv1.Metric, 0, len(targets)*5)
+	for _, r := range results {
+		metrics = append(metrics, r...)
 	}
 
 	if len(metrics) == 0 {

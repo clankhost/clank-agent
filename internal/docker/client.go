@@ -319,6 +319,18 @@ func (m *Manager) BuildImageWithOpts(ctx context.Context, opts ImageBuildOpts, o
 	return nil
 }
 
+// defaultLogConfig returns the json-file logging driver configuration with
+// size and file-count rotation caps so managed containers cannot fill the host disk.
+func defaultLogConfig() container.LogConfig {
+	return container.LogConfig{
+		Type: "json-file",
+		Config: map[string]string{
+			"max-size": "10m",
+			"max-file": "3",
+		},
+	}
+}
+
 // RunContainer creates and starts a container with the given options.
 // Returns the container ID.
 func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error) {
@@ -394,6 +406,7 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 	hostConfig := &container.HostConfig{
 		Resources:     resources,
 		RestartPolicy: container.RestartPolicy{Name: restartPolicy},
+		LogConfig:     defaultLogConfig(),
 		Mounts:        mounts,
 		CapDrop:       []string{"ALL"},
 		CapAdd: []string{
@@ -852,14 +865,16 @@ func (m *Manager) ContainerExec(ctx context.Context, containerID string, cmd []s
 	}
 	defer hijack.Close()
 
-	output, _ := io.ReadAll(hijack.Reader)
+	outBuf := &boundedBuffer{limit: defaultExecMaxOutputBytes}
+	_, _ = io.Copy(outBuf, hijack.Reader)
+	output := outBuf.buf.String()
 
 	inspect, err := m.cli.ContainerExecInspect(ctx, execResp.ID)
 	if err != nil {
-		return -1, string(output), fmt.Errorf("inspecting exec: %w", err)
+		return -1, output, fmt.Errorf("inspecting exec: %w", err)
 	}
 
-	return inspect.ExitCode, string(output), nil
+	return inspect.ExitCode, output, nil
 }
 
 type boundedBuffer struct {
@@ -1787,13 +1802,64 @@ func (m *Manager) PreviewCleanup(ctx context.Context, protectedImageRefs []strin
 	return &summary, nil
 }
 
-// ApplyCleanup rejects the legacy daemon-wide executor. Destructive cleanup is
-// reintroduced only through an exact-target, ownership-aware command after the
-// shadow planner rollout has been validated.
+// PruneBuildCache prunes unused BuildKit cache entries, keeping up to
+// keepStorageBytes of cache storage.
+func (m *Manager) PruneBuildCache(ctx context.Context, keepStorageBytes int64) (int64, error) {
+	if m.cli == nil {
+		return 0, fmt.Errorf("docker client not initialized")
+	}
+	report, err := m.cli.BuildCachePrune(ctx, build.CachePruneOptions{
+		KeepStorage: keepStorageBytes,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("pruning build cache: %w", err)
+	}
+	return int64(report.SpaceReclaimed), nil
+}
+
+// ApplyCleanup performs safe, ownership-aware Docker cleanup: it removes only
+// unreferenced Clank-built service images (clank-*) not in protectedImageRefs,
+// and prunes unused BuildKit cache. Never removes running/stopped containers,
+// non-clank images, or volumes.
 func (m *Manager) ApplyCleanup(ctx context.Context, protectedImageRefs []string) (*CleanupSummary, error) {
-	_ = ctx
-	_ = protectedImageRefs
-	return nil, fmt.Errorf("legacy broad Docker cleanup is disabled; preview only")
+	if m.cli == nil {
+		return nil, fmt.Errorf("docker client not initialized")
+	}
+
+	plan, err := m.computeCleanupPlan(ctx, protectedImageRefs)
+	if err != nil {
+		return nil, err
+	}
+
+	var reclaimed int64
+	removedImages := 0
+	for _, img := range plan.unusedImages {
+		if !strings.HasPrefix(img.ID, "clank-") {
+			continue
+		}
+		if _, rmErr := m.cli.ImageRemove(ctx, img.ID, image.RemoveOptions{Force: false}); rmErr != nil {
+			log.Printf("[cleanup] Skipping image %s: %v", img.ID, rmErr)
+			continue
+		}
+		removedImages++
+		if img.Bytes > 0 {
+			reclaimed += img.Bytes
+		}
+	}
+
+	if bcReclaimed, bcErr := m.PruneBuildCache(ctx, 0); bcErr != nil {
+		log.Printf("[cleanup] Build cache prune warning: %v", bcErr)
+	} else if bcReclaimed > 0 {
+		reclaimed += bcReclaimed
+	}
+
+	summary := *plan.summary
+	summary.Applied = true
+	summary.ReclaimedBytesActual = reclaimed
+	if removedImages > 0 {
+		log.Printf("[cleanup] Removed %d unused clank-* image(s), reclaimed %d bytes total", removedImages, reclaimed)
+	}
+	return &summary, nil
 }
 
 func sortedKeys(values map[string]struct{}) []string {

@@ -6,9 +6,20 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/mem"
+)
+
+const slowInfoCacheTTL = 10 * time.Minute
+
+var (
+	dockerVersionMu     sync.Mutex
+	cachedDockerVersion string
+	dockerVersionAt     time.Time
+	detectDockerFn      = detectDockerUncached
+	nowFunc             = time.Now
 )
 
 // Info holds collected system information.
@@ -64,6 +75,24 @@ func Collect() *Info {
 }
 
 func detectDocker() string {
+	dockerVersionMu.Lock()
+	if !dockerVersionAt.IsZero() && nowFunc().Sub(dockerVersionAt) < slowInfoCacheTTL {
+		v := cachedDockerVersion
+		dockerVersionMu.Unlock()
+		return v
+	}
+	dockerVersionMu.Unlock()
+
+	v := detectDockerFn()
+
+	dockerVersionMu.Lock()
+	cachedDockerVersion = v
+	dockerVersionAt = nowFunc()
+	dockerVersionMu.Unlock()
+	return v
+}
+
+func detectDockerUncached() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "docker", "version", "--format", "{{.Server.Version}}").Output()

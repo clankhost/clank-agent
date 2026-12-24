@@ -99,6 +99,7 @@ func traefikContainerConfig(ports nat.PortMap) (*container.Config, *container.Ho
 			},
 		},
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+		LogConfig:     defaultLogConfig(),
 	}
 
 	networkConfig := &network.NetworkingConfig{
