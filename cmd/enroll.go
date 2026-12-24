@@ -44,8 +44,12 @@ func checkEnrollTrust(isTunnel bool, caFingerprint string, insecure bool) error 
 }
 
 func runEnroll(cmd *cobra.Command, args []string) error {
-	if enrollToken == "" {
-		return fmt.Errorf("--token is required")
+	token := enrollToken
+	if token == "" {
+		token = os.Getenv("CLANK_ENROLL_TOKEN")
+	}
+	if token == "" {
+		return fmt.Errorf("--token (or CLANK_ENROLL_TOKEN) is required")
 	}
 	if enrollServer == "" {
 		return fmt.Errorf("--server is required")
@@ -89,9 +93,9 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	var resp *grpcclient.EnrollResponse
 	var err error
 	if isTunnel {
-		resp, err = grpcclient.EnrollTunnel(enrollServer, enrollToken, info)
+		resp, err = grpcclient.EnrollTunnel(enrollServer, token, info)
 	} else {
-		resp, err = grpcclient.Enroll(enrollServer, enrollToken, enrollCAFingerprint, info)
+		resp, err = grpcclient.Enroll(enrollServer, token, enrollCAFingerprint, info)
 	}
 	if err != nil {
 		return fmt.Errorf("enrollment failed: %w", err)
@@ -149,7 +153,7 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 }
 
 func init() {
-	enrollCmd.Flags().StringVar(&enrollToken, "token", "", "enrollment token (required)")
+	enrollCmd.Flags().StringVar(&enrollToken, "token", "", "enrollment token (required; falls back to CLANK_ENROLL_TOKEN env var)")
 	enrollCmd.Flags().StringVar(&enrollServer, "server", "", "gRPC endpoint host:port (required)")
 	enrollCmd.Flags().StringVar(&enrollCAFingerprint, "ca-fingerprint", "",
 		"SHA-256 fingerprint of the control plane CA cert (format: sha256:<hex>)")
