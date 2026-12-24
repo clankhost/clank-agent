@@ -59,6 +59,10 @@ func (e *Executor) executeRestore(ctx context.Context, cmd *clankv1.BackupComman
 			return result
 		}
 	case "restore:all":
+		if err := e.validateRestoreVolumes(ctx, cmd, backupDir); err != nil {
+			result.ErrorMessage = fmt.Sprintf("volume restore preflight failed: %v", err)
+			return result
+		}
 		if err := e.restoreDatabase(ctx, cmd, backupDir); err != nil {
 			result.ErrorMessage = fmt.Sprintf("database restore failed: %v", err)
 			return result
@@ -79,7 +83,7 @@ func (e *Executor) executeRestore(ctx context.Context, cmd *clankv1.BackupComman
 // failed backup and must not be restored.
 func (e *Executor) backupDirExists(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string) (bool, error) {
 	backupRoot := path.Join("/backups", backupDir)
-	helperName := fmt.Sprintf("clank-restore-check-%s", shortID(cmd.GetBackupId(), 8))
+	helperName := uniqueHelperName(fmt.Sprintf("clank-restore-check-%s", shortID(cmd.GetBackupId(), 8)))
 
 	helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
 		Name:       helperName,
@@ -155,7 +159,7 @@ func (e *Executor) restoreDatabase(ctx context.Context, cmd *clankv1.BackupComma
 	log.Printf("Running database restore for %s (%s)", serviceSlug, dbType)
 
 	projectNetwork := fmt.Sprintf("clank-project-%s", cmd.GetProjectSlug())
-	helperName := fmt.Sprintf("clank-restore-db-%s", shortID(cmd.GetBackupId(), 8))
+	helperName := uniqueHelperName(fmt.Sprintf("clank-restore-db-%s", shortID(cmd.GetBackupId(), 8)))
 
 	helperID, err := e.runHelper(ctx, docker.RunOpts{
 		Image:      image,
@@ -253,6 +257,64 @@ func (e *Executor) pauseVolumeUsers(ctx context.Context, volumes []*clankv1.Volu
 	return resume, nil
 }
 
+// validateRestoreVolumesScript verifies that the backup contains archives for
+// all requested volumes (either named or legacy positional archives) without
+// modifying any target volume or database.
+const validateRestoreVolumesScript = `set -e
+dir="$1"; shift
+found=0
+for a in "$@"; do if [ -f "$a" ]; then found=$((found + 1)); fi; done
+if [ "$found" -eq 0 ]; then
+  legacy=0
+  while [ -f "$dir/volume_$legacy.tar.gz" ]; do legacy=$((legacy + 1)); done
+  if [ "$legacy" -ne "$#" ]; then
+    echo "backup holds $legacy volume(s) but the service has $#" >&2; exit 1
+  fi
+elif [ "$found" -ne "$#" ]; then
+  echo "backup has archives for only $found of $# volumes" >&2; exit 1
+fi`
+
+// validateRestoreVolumes checks volume names and archive presence before
+// mutating the database in a restore:all operation.
+func (e *Executor) validateRestoreVolumes(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string) error {
+	volumeMounts := cmd.GetVolumeMounts()
+	if len(volumeMounts) == 0 {
+		return nil
+	}
+
+	backupRoot := path.Join("/backups", backupDir)
+	archives := make([]string, 0, len(volumeMounts))
+	for _, vm := range volumeMounts {
+		if err := validateBackupSegment("volume_name", vm.GetName()); err != nil {
+			return err
+		}
+		archives = append(archives, path.Join(backupRoot, volumeArchiveName(vm.GetName())))
+	}
+
+	helperName := uniqueHelperName(fmt.Sprintf("clank-restore-volcheck-%s", shortID(cmd.GetBackupId(), 8)))
+	helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
+		Name:       helperName,
+		Entrypoint: []string{"sh", "-c"},
+		Command:    append([]string{validateRestoreVolumesScript, "--", backupRoot}, archives...),
+		Volumes: []docker.VolumeMount{
+			{Name: backupVolumeName, MountPath: "/backups", ReadOnly: true},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("starting volume restore preflight helper: %w", err)
+	}
+	defer e.removeHelper(ctx, helperID)
+
+	exitCode, err := e.docker.WaitContainer(ctx, helperID)
+	if err != nil {
+		return fmt.Errorf("waiting for volume restore preflight helper: %w", err)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("volume archives missing or mismatched (exit code %d)", exitCode)
+	}
+	return nil
+}
+
 // restoreVolumes replaces the contents of each volume with its backed-up archive.
 // Containers using the volumes are stopped for the duration.
 func (e *Executor) restoreVolumes(ctx context.Context, cmd *clankv1.BackupCommand, backupDir string) (err error) {
@@ -280,7 +342,7 @@ func (e *Executor) restoreVolumes(ctx context.Context, cmd *clankv1.BackupComman
 
 	for i, vm := range volumeMounts {
 		volName := vm.GetName()
-		helperName := fmt.Sprintf("clank-restore-vol-%s-%d", shortID(cmd.GetBackupId(), 8), i)
+		helperName := uniqueHelperName(fmt.Sprintf("clank-restore-vol-%s-%d", shortID(cmd.GetBackupId(), 8), i))
 
 		helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
 			Name:       helperName,

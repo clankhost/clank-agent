@@ -68,10 +68,8 @@ func (p *CFTunnelProvider) Disable(ctx context.Context, cfg ProviderConfig) (*Pr
 	token := cfg.Config["tunnel_token"]
 	if token != "" {
 		name := p.containerName(token)
-		id, _, err := p.docker.FindContainerByLabel(ctx, "clank.cftunnel.name", name)
-		if err == nil && id != "" {
-			log.Printf("[cftunnel] Stopping cloudflared container %s", name)
-			_ = p.docker.StopAndRemove(ctx, id)
+		if err := p.docker.RemoveCloudflaredNamed(ctx, name); err != nil {
+			log.Printf("[cftunnel] Warning: failed to remove cloudflared container %s: %v", name, err)
 		}
 	}
 

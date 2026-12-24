@@ -11,6 +11,8 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -78,6 +80,16 @@ func shortID(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// uniqueHelperName appends a random hex suffix to a helper container name prefix
+// so concurrent or retried backup/restore helpers never collide on container name.
+func uniqueHelperName(prefix string) string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s-%x", prefix, time.Now().UnixNano())
+	}
+	return fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(b[:]))
 }
 
 type dockerManager interface {
@@ -394,7 +406,7 @@ func (e *Executor) runDumpViaHelper(ctx context.Context, cmd *clankv1.BackupComm
 
 	// Resolve project network
 	projectNetwork := fmt.Sprintf("clank-project-%s", cmd.GetProjectSlug())
-	helperName := fmt.Sprintf("clank-backup-%s", shortID(cmd.GetBackupId(), 8))
+	helperName := uniqueHelperName(fmt.Sprintf("clank-backup-%s", shortID(cmd.GetBackupId(), 8)))
 
 	helperID, err := e.runHelper(ctx, docker.RunOpts{
 		Image:      image,
@@ -501,7 +513,7 @@ done`
 	command = append(command, script, "--", backupRoot)
 	command = append(command, tarArgs...)
 
-	helperName := fmt.Sprintf("clank-backup-vol-%s", shortID(cmd.GetBackupId(), 8))
+	helperName := uniqueHelperName(fmt.Sprintf("clank-backup-vol-%s", shortID(cmd.GetBackupId(), 8)))
 	helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
 		Name:       helperName,
 		Entrypoint: []string{"sh", "-c"},
@@ -559,7 +571,7 @@ func (e *Executor) writeMetadata(ctx context.Context, cmd *clankv1.BackupCommand
 	}
 
 	backupRoot := path.Join("/backups", backupDir)
-	helperName := fmt.Sprintf("clank-backup-meta-%s", shortID(cmd.GetBackupId(), 8))
+	helperName := uniqueHelperName(fmt.Sprintf("clank-backup-meta-%s", shortID(cmd.GetBackupId(), 8)))
 
 	helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
 		Name:       helperName,
@@ -592,7 +604,7 @@ func (e *Executor) deleteBackup(ctx context.Context, cmd *clankv1.BackupCommand)
 	}
 	backupRoot := path.Join("/backups", cmd.GetProjectSlug(), cmd.GetServiceSlug(), cmd.GetBackupId())
 
-	helperName := fmt.Sprintf("clank-backup-del-%s", shortID(cmd.GetBackupId(), 8))
+	helperName := uniqueHelperName(fmt.Sprintf("clank-backup-del-%s", shortID(cmd.GetBackupId(), 8)))
 	helperID, err := e.runAlpineHelper(ctx, docker.RunOpts{
 		Name:       helperName,
 		Entrypoint: []string{"sh", "-c"},
@@ -710,7 +722,7 @@ func (e *Executor) enforceRetention(ctx context.Context, cmd *clankv1.BackupComm
 // execInHelper runs a shell command in an ephemeral alpine container with
 // the backup volume mounted. Returns the demuxed stdout output.
 func (e *Executor) execInHelper(ctx context.Context, shellCmd string, args ...string) (string, error) {
-	helperName := fmt.Sprintf("clank-backup-helper-%d", time.Now().UnixNano()%100000)
+	helperName := uniqueHelperName("clank-backup-helper")
 	command := make([]string, 0, 2+len(args))
 	command = append(command, shellCmd, "--")
 	command = append(command, args...)

@@ -163,14 +163,76 @@ func TestEveryHelperDisablesRestart(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"clank-backup-aaaaaaaa", "clank-backup-vol-aaaaaaaa", "clank-backup-meta-aaaaaaaa",
-		"clank-backup-offsite-up-aaaaaaaa", "clank-backup-del-aaaaaaaa", "clank-restore-check-aaaaaaaa",
-		"clank-restore-dl-aaaaaaaa", "clank-restore-db-aaaaaaaa", "clank-restore-vol-aaaaaaaa-0",
+		"clank-backup-aaaaaaaa-", "clank-backup-vol-aaaaaaaa-", "clank-backup-meta-aaaaaaaa-",
+		"clank-backup-offsite-up-aaaaaaaa-", "clank-backup-del-aaaaaaaa-", "clank-restore-check-aaaaaaaa-",
+		"clank-restore-dl-aaaaaaaa-", "clank-restore-volcheck-aaaaaaaa-", "clank-restore-db-aaaaaaaa-",
+		"clank-restore-vol-aaaaaaaa-0-",
 	} {
-		if !names[want] {
-			t.Errorf("helper %s never ran, so its restart policy is unchecked", want)
+		matched := false
+		for name := range names {
+			if strings.HasPrefix(name, want) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("helper with prefix %s never ran, so its restart policy is unchecked", want)
 		}
 	}
+}
+
+func TestUniqueHelperNamesAvoidCollisions(t *testing.T) {
+	seen := make(map[string]bool, 32)
+	for i := 0; i < 32; i++ {
+		name := uniqueHelperName("clank-backup-helper")
+		if !strings.HasPrefix(name, "clank-backup-helper-") {
+			t.Fatalf("unexpected helper name %q", name)
+		}
+		if seen[name] {
+			t.Fatalf("duplicate helper name generated: %q", name)
+		}
+		seen[name] = true
+	}
+}
+
+func TestRestoreAllPreValidatesVolumesBeforeDatabase(t *testing.T) {
+	t.Run("invalid volume name aborts before database restore", func(t *testing.T) {
+		dm := &fakeDockerManager{imagePresent: true}
+		cmd := volumeCommand("restore:all", "../escape")
+		cmd.DatabaseType = "postgres"
+		res := execute(dm, cmd)
+		if res.GetSuccess() {
+			t.Fatal("expected restore:all with invalid volume name to fail")
+		}
+		for _, opts := range dm.containers() {
+			if strings.HasPrefix(opts.Name, "clank-restore-db-") {
+				t.Fatalf("database restore ran despite invalid volume name: %s", opts.Name)
+			}
+		}
+	})
+
+	t.Run("missing volume archive aborts before database restore", func(t *testing.T) {
+		dm := &fakeDockerManager{
+			imagePresent: true,
+			waitFn: func(_ string, opts docker.RunOpts) (int64, error) {
+				if strings.HasPrefix(opts.Name, "clank-restore-volcheck-") {
+					return 1, nil
+				}
+				return 0, nil
+			},
+		}
+		cmd := volumeCommand("restore:all", "vol-a")
+		cmd.DatabaseType = "postgres"
+		res := execute(dm, cmd)
+		if res.GetSuccess() {
+			t.Fatal("expected restore:all with missing volume archive to fail")
+		}
+		for _, opts := range dm.containers() {
+			if strings.HasPrefix(opts.Name, "clank-restore-db-") {
+				t.Fatalf("database restore ran despite failed volume preflight: %s", opts.Name)
+			}
+		}
+	})
 }
 
 func TestDumpHelperRemovedBeforeSizeCheck(t *testing.T) {

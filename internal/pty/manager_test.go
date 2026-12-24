@@ -544,3 +544,39 @@ func TestHandleAsync_ImmediateCloseCancelsPendingOpen(t *testing.T) {
 	}
 	t.Fatalf("expected session to be cancelled and not left active (active=%d)", mgr.ActiveCount())
 }
+
+func TestManager_InputDoesNotBlockOnStalledPTY(t *testing.T) {
+	fake := newFakeDockerPTY()
+	outCh := make(chan *clankv1.PtyOutput, 128)
+	mgr := NewManager(fake, func(out *clankv1.PtyOutput) {
+		outCh <- out
+	})
+	defer mgr.CloseAll()
+
+	mgr.Handle(context.Background(), &clankv1.PtyCommand{
+		SessionId:     "sess-stalled",
+		Action:        clankv1.PtyCommand_OPEN,
+		ContainerName: "clank-app-1",
+	})
+	waitOutput(t, outCh, func(o *clankv1.PtyOutput) bool { return o.GetReady() })
+
+	// Never read from fake.peer("exec-1") so net.Pipe writes block indefinitely.
+	start := time.Now()
+	for i := 0; i < inputQueueSize+10; i++ {
+		mgr.HandleAsync(context.Background(), &clankv1.PtyCommand{
+			SessionId: "sess-stalled",
+			Action:    clankv1.PtyCommand_INPUT,
+			Data:      []byte("x"),
+		})
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("handleInput blocked on stalled PTY for %s", elapsed)
+	}
+
+	errOut := waitOutput(t, outCh, func(o *clankv1.PtyOutput) bool {
+		return strings.Contains(o.GetErrorMessage(), "buffer full")
+	})
+	if errOut.GetClosed() {
+		t.Fatal("buffer-full warning should not mark session closed")
+	}
+}

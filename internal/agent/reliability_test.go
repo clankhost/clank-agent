@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,5 +237,287 @@ func TestUpdateIsConfirmedOnlyByAStreamThatStaysOpen(t *testing.T) {
 	a.confirmUpdateWhenHealthy(context.Background())
 	if selfupdate.LoadState(dir) != nil {
 		t.Fatal("a healthy connection did not confirm the update")
+	}
+}
+
+func TestConcurrentDeploysAreSerializedPerService(t *testing.T) {
+	var ops serviceOps
+
+	_, finish1, err := ops.beginDeploy(context.Background(), "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Different service deploys concurrently without waiting.
+	_, finishOther, err := ops.beginDeploy(context.Background(), "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishOther()
+
+	// Second deploy for the same slug must block until finish1() is called.
+	acquired := make(chan func(), 1)
+	go func() {
+		_, finish2, err := ops.beginDeploy(context.Background(), "api")
+		if err != nil {
+			t.Errorf("second beginDeploy failed: %v", err)
+			return
+		}
+		acquired <- finish2
+	}()
+
+	select {
+	case <-acquired:
+		t.Fatal("second deploy for same service ran concurrently with first")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	finish1()
+	select {
+	case finish2 := <-acquired:
+		finish2()
+	case <-time.After(2 * time.Second):
+		t.Fatal("second deploy did not proceed after first finished")
+	}
+}
+
+func TestRemoveCancelsQueuedDeployBehindActiveDeploy(t *testing.T) {
+	var ops serviceOps
+
+	ctx1, finish1, err := ops.beginDeploy(context.Background(), "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	queuedErr := make(chan error, 1)
+	go func() {
+		_, finish2, err := ops.beginDeploy(context.Background(), "api")
+		if err == nil {
+			finish2()
+		}
+		queuedErr <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	remDone := make(chan func(), 1)
+	go func() {
+		finishRem, err := ops.beginRemoval(context.Background(), "api", 2*time.Second)
+		if err != nil {
+			t.Errorf("beginRemoval failed: %v", err)
+			return
+		}
+		remDone <- finishRem
+	}()
+
+	select {
+	case <-ctx1.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("REMOVE did not cancel active deploy")
+	}
+	finish1()
+
+	select {
+	case err := <-queuedErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued deploy err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued deploy did not exit after REMOVE")
+	}
+
+	select {
+	case finishRem := <-remDone:
+		finishRem()
+	case <-time.After(2 * time.Second):
+		t.Fatal("REMOVE did not proceed")
+	}
+}
+
+func TestBackupAndDeployAreSerializedAndRemoveCancelsBackup(t *testing.T) {
+	var ops serviceOps
+
+	backupCtx, finishBackup, err := ops.beginBackup(context.Background(), "db")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Deploy must wait while backup/restore holds the service lock.
+	deployStarted := make(chan struct{})
+	go func() {
+		_, finishDeploy, err := ops.beginDeploy(context.Background(), "db")
+		if err == nil {
+			close(deployStarted)
+			finishDeploy()
+		}
+	}()
+
+	select {
+	case <-deployStarted:
+		t.Fatal("deploy started while backup/restore was active")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// REMOVE cancels the in-flight backup/restore and waits for it to finish.
+	remDone := make(chan func(), 1)
+	go func() {
+		finishRem, err := ops.beginRemoval(context.Background(), "db", 2*time.Second)
+		if err == nil {
+			remDone <- finishRem
+		}
+	}()
+
+	select {
+	case <-backupCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("REMOVE did not cancel active backup/restore")
+	}
+	finishBackup()
+
+	select {
+	case finishRem := <-remDone:
+		finishRem()
+	case <-time.After(2 * time.Second):
+		t.Fatal("REMOVE did not complete after backup finished")
+	}
+}
+
+type failingOnceStream struct {
+	*fakeConnectStream
+	mu        sync.Mutex
+	failAfter int
+	onFail    func()
+	sentCount int
+}
+
+func (s *failingOnceStream) Send(m *clankv1.AgentMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sentCount >= s.failAfter {
+		if s.onFail != nil {
+			fn := s.onFail
+			s.onFail = nil
+			fn()
+		}
+		return errors.New("stream broken")
+	}
+	s.sentCount++
+	return s.fakeConnectStream.Send(m)
+}
+
+func TestPendingResultsPersistAndPreserveOrderOnRetry(t *testing.T) {
+	spoolPath := filepath.Join(t.TempDir(), "pending-results.json")
+	h := &CommandHandler{pendingSpoolPath: spoolPath}
+	h.queuePendingResult(progress("built"))
+	h.queuePendingResult(progress("active"))
+
+	// Reload in a fresh handler to verify persistence across restarts.
+	reloaded := &CommandHandler{pendingSpoolPath: spoolPath}
+	reloaded.loadPendingResults()
+	if reloaded.PendingResultCount() != 2 {
+		t.Fatalf("reloaded pending count = %d, want 2", reloaded.PendingResultCount())
+	}
+
+	// Fail on the 2nd item while a 3rd item is queued concurrently; verify
+	// the unsent 2nd item is prepended AHEAD of the newly queued 3rd item.
+	flaky := &failingOnceStream{
+		fakeConnectStream: newFakeConnectStream(),
+		failAfter:         1,
+		onFail: func() {
+			reloaded.queuePendingResult(progress("failed"))
+		},
+	}
+	reloaded.DrainPendingResults(flaky)
+
+	next := newFakeConnectStream()
+	reloaded.DrainPendingResults(next)
+	if got := next.statuses(); !slices.Equal(got, []string{"active", "failed"}) {
+		t.Fatalf("retry order = %v, want [active failed]", got)
+	}
+	if reloaded.PendingResultCount() != 0 {
+		t.Fatalf("pending count after full drain = %d, want 0", reloaded.PendingResultCount())
+	}
+}
+
+func TestFinishUpdateDrainsPendingResultsBeforeRestart(t *testing.T) {
+	origTimeout := updatePendingDrainTimeout
+	origPoll := updatePendingDrainPoll
+	origDelay := updateAckFlushDelay
+	updatePendingDrainTimeout = 500 * time.Millisecond
+	updatePendingDrainPoll = 10 * time.Millisecond
+	updateAckFlushDelay = 0
+	t.Cleanup(func() {
+		updatePendingDrainTimeout = origTimeout
+		updatePendingDrainPoll = origPoll
+		updateAckFlushDelay = origDelay
+	})
+
+	restarted := false
+	h := &CommandHandler{
+		currentVersion: "1.0.0",
+		restart:        func() { restarted = true },
+	}
+	h.queuePendingResult(progress("active"))
+
+	// Stream fails first send (the update ACK), then succeeds on retry.
+	var attempts atomic.Int32
+	stream := newFakeConnectStream()
+	flaky := &recoveringStream{
+		fakeConnectStream: stream,
+		failUntil:         1,
+		attempts:          &attempts,
+	}
+
+	h.finishUpdate(context.Background(), flaky, "2.0.0")
+	if !restarted {
+		t.Fatal("finishUpdate did not call restart")
+	}
+	if h.PendingResultCount() != 0 {
+		t.Fatalf("pending results left undrained before restart: %d", h.PendingResultCount())
+	}
+}
+
+type recoveringStream struct {
+	*fakeConnectStream
+	failUntil int32
+	attempts  *atomic.Int32
+}
+
+func (s *recoveringStream) Send(m *clankv1.AgentMessage) error {
+	if s.attempts.Add(1) <= s.failUntil {
+		return errors.New("stream reconnecting")
+	}
+	return s.fakeConnectStream.Send(m)
+}
+
+func TestClaimDeploymentAtomicAndPrunesExpired(t *testing.T) {
+	h := &CommandHandler{
+		deploymentsSeen: map[string]time.Time{
+			"expired-1": time.Now().Add(-time.Minute),
+			"expired-2": time.Now().Add(-time.Second),
+		},
+	}
+
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if h.claimDeployment("dep-race") {
+				winners.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if winners.Load() != 1 {
+		t.Fatalf("claimDeployment winners = %d, want 1", winners.Load())
+	}
+	h.deploymentsMu.Lock()
+	_, hasExpired1 := h.deploymentsSeen["expired-1"]
+	_, hasExpired2 := h.deploymentsSeen["expired-2"]
+	h.deploymentsMu.Unlock()
+	if hasExpired1 || hasExpired2 {
+		t.Fatal("expired deployment entries were not pruned on claim")
 	}
 }

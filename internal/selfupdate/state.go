@@ -31,13 +31,40 @@ func LoadState(cfgDir string) *UpdateState {
 	return &s
 }
 
-// SaveState writes the update state file to the config directory.
+// SaveState atomically writes the update state file to the config directory.
 func SaveState(cfgDir string, s *UpdateState) error {
 	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(cfgDir, stateFile), data, 0600)
+	tmpFile, err := os.CreateTemp(cfgDir, ".update-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(cfgDir, stateFile)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // ClearState removes the update state file.

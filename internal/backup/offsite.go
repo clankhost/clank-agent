@@ -142,7 +142,7 @@ func (e *Executor) uploadOffsite(ctx context.Context, cmd *clankv1.BackupCommand
 	defer cancel()
 
 	backupRoot := path.Join("/backups", backupDir)
-	helperName := fmt.Sprintf("clank-backup-offsite-up-%s", shortID(cmd.GetBackupId(), 8))
+	helperName := uniqueHelperName(fmt.Sprintf("clank-backup-offsite-up-%s", shortID(cmd.GetBackupId(), 8)))
 
 	helperID, err := e.runAlpineHelper(uploadCtx, docker.RunOpts{
 		Name:       helperName,
@@ -318,7 +318,7 @@ func (e *Executor) downloadOffsite(ctx context.Context, cmd *clankv1.BackupComma
 		}
 	}()
 
-	helperName := fmt.Sprintf("clank-restore-dl-%s", shortID(cmd.GetBackupId(), 8))
+	helperName := uniqueHelperName(fmt.Sprintf("clank-restore-dl-%s", shortID(cmd.GetBackupId(), 8)))
 
 	helperID, err := e.runAlpineHelper(downloadCtx, docker.RunOpts{
 		Name:       helperName,

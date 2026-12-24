@@ -7,7 +7,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // singletonDaemon fakes a Docker daemon with one running container ("old") and
@@ -142,5 +144,48 @@ func TestEnsureCloudflaredKeepsWorkingTunnel(t *testing.T) {
 				t.Fatalf("err=%v calls=%v, want error=%v calls=%v", err, daemon.calls, tc.wantErr, tc.want)
 			}
 		})
+	}
+}
+
+func TestCloudflaredNamedEnsureAndRemoveAreSynchronized(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxConcurrent atomic.Int32
+	daemon := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			_, _ = w.Write([]byte(`[{"Id":"cf-1","Names":["/clank-cftunnel-abc"],"State":"running"}]`))
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+
+	mgr := newTestDockerManager(t, daemon)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = mgr.EnsureCloudflaredNamed(context.Background(), "clank-cftunnel-abc", "tok")
+		}()
+		go func() {
+			defer wg.Done()
+			_ = mgr.RemoveCloudflaredNamed(context.Background(), "clank-cftunnel-abc")
+		}()
+	}
+	wg.Wait()
+
+	if maxConcurrent.Load() > 1 {
+		t.Fatalf("concurrent cloudflared named ops overlapped (max=%d), want 1", maxConcurrent.Load())
 	}
 }

@@ -131,6 +131,9 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 		return fmt.Errorf("tunnel token is empty")
 	}
 
+	m.cloudflaredMu.Lock()
+	defer m.cloudflaredMu.Unlock()
+
 	// Check if this named container is already running
 	id, _, err := m.FindContainerByLabel(ctx, "clank.cftunnel.name", name)
 	if err != nil {
@@ -181,4 +184,25 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 
 	log.Printf("Cloudflared %s started (container %s)", name, resp.ID[:min(12, len(resp.ID))])
 	return nil
+}
+
+// RemoveCloudflaredNamed stops and removes a named BYO cloudflared container,
+// synchronized with EnsureCloudflaredNamed via cloudflaredMu.
+func (m *Manager) RemoveCloudflaredNamed(ctx context.Context, name string) error {
+	if name == "" {
+		return nil
+	}
+
+	m.cloudflaredMu.Lock()
+	defer m.cloudflaredMu.Unlock()
+
+	id, _, err := m.FindContainerByLabel(ctx, "clank.cftunnel.name", name)
+	if err != nil {
+		return fmt.Errorf("checking for cloudflared %s: %w", name, err)
+	}
+	if id == "" {
+		return nil
+	}
+	log.Printf("Stopping cloudflared container %s", name)
+	return m.StopAndRemove(ctx, id)
 }

@@ -112,3 +112,22 @@ func TestUpdateThatNeverReplacedTheBinaryIsDiscarded(t *testing.T) {
 		t.Fatal("stale update state was not simply discarded")
 	}
 }
+
+func TestSaveStateAtomicLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	want := &UpdateState{Status: "pending", FromVersion: "1.0.0", ToVersion: "2.0.0", Attempts: 1}
+	if err := SaveState(dir, want); err != nil {
+		t.Fatalf("SaveState failed: %v", err)
+	}
+	got := LoadState(dir)
+	if got == nil || *got != *want {
+		t.Fatalf("LoadState = %+v, want %+v", got, want)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != stateFile {
+		t.Fatalf("unexpected files in state dir: %v", entries)
+	}
+}

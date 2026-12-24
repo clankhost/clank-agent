@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/clankhost/clank-agent/internal/pty"
 	"github.com/clankhost/clank-agent/internal/selfupdate"
 	"github.com/clankhost/clank-agent/internal/sysinfo"
+	"google.golang.org/protobuf/proto"
 )
 
 // Terminal/milestone deploy statuses — if Send fails for these, queue for retry.
@@ -51,8 +54,9 @@ type CommandHandler struct {
 
 	// pendingResults holds deploy progress messages whose Send failed
 	// (stream broke mid-deploy). Drained on the next successful connection.
-	pendingMu      sync.Mutex
-	pendingResults []*clankv1.AgentMessage
+	pendingMu        sync.Mutex
+	pendingResults   []*clankv1.AgentMessage
+	pendingSpoolPath string
 
 	// serviceOps serializes deploys and removals of the same service slug.
 	serviceOps serviceOps
@@ -100,19 +104,22 @@ func NewCommandHandler(dm *docker.Manager, b *build.Builder, d *deploy.Deployer,
 		maxBuilds = 2
 	}
 
-	return &CommandHandler{
-		docker:         dm,
-		builder:        b,
-		deployer:       d,
-		endpointMgr:    epMgr,
-		cfg:            cfg,
-		cfgMu:          cfgMu,
-		cfgDir:         cfgDir,
-		currentVersion: version,
-		logCollector:   lc,
-		buildSem:       make(chan struct{}, maxBuilds),
-		ptyMgr:         pty.NewManager(dm, nil),
+	h := &CommandHandler{
+		docker:           dm,
+		builder:          b,
+		deployer:         d,
+		endpointMgr:      epMgr,
+		cfg:              cfg,
+		cfgMu:            cfgMu,
+		cfgDir:           cfgDir,
+		currentVersion:   version,
+		logCollector:     lc,
+		buildSem:         make(chan struct{}, maxBuilds),
+		ptyMgr:           pty.NewManager(dm, nil),
+		pendingSpoolPath: filepath.Join(selfupdate.BinDir(), pendingResultsSpoolFile),
 	}
+	h.loadPendingResults()
+	return h
 }
 
 // SetPTYSender configures the callback used to emit PtyOutput messages.
@@ -178,13 +185,123 @@ func stripUnsendable(msg *clankv1.AgentMessage) bool {
 	return true
 }
 
+const (
+	maxPendingResults       = 64
+	pendingResultsSpoolFile = "pending-results.json"
+)
+
+// persistPendingResultsLocked atomically writes pendingResults to disk when
+// pendingSpoolPath is configured. Caller must hold h.pendingMu.
+func (h *CommandHandler) persistPendingResultsLocked() {
+	if h.pendingSpoolPath == "" {
+		return
+	}
+	if len(h.pendingResults) == 0 {
+		if err := os.Remove(h.pendingSpoolPath); err != nil && !os.IsNotExist(err) {
+			log.Printf("Warning: failed to remove empty pending results spool: %v", err)
+		}
+		return
+	}
+
+	encoded := make([][]byte, 0, len(h.pendingResults))
+	for _, msg := range h.pendingResults {
+		b, err := proto.Marshal(msg)
+		if err != nil {
+			log.Printf("Warning: failed to marshal pending result for spool: %v", err)
+			continue
+		}
+		encoded = append(encoded, b)
+	}
+	data, err := json.Marshal(encoded)
+	if err != nil {
+		log.Printf("Warning: failed to encode pending results spool: %v", err)
+		return
+	}
+
+	dir := filepath.Dir(h.pendingSpoolPath)
+	tmpFile, err := os.CreateTemp(dir, ".pending-results-*.tmp")
+	if err != nil {
+		log.Printf("Warning: failed to create pending results temp file: %v", err)
+		return
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		log.Printf("Warning: failed to write pending results spool: %v", err)
+		return
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		log.Printf("Warning: failed to sync pending results spool: %v", err)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		log.Printf("Warning: failed to close pending results spool: %v", err)
+		return
+	}
+	if err := os.Rename(tmpPath, h.pendingSpoolPath); err != nil {
+		log.Printf("Warning: failed to rename pending results spool: %v", err)
+		return
+	}
+	cleanup = false
+}
+
+// loadPendingResults reloads persisted pending results from disk on startup.
+func (h *CommandHandler) loadPendingResults() {
+	if h.pendingSpoolPath == "" {
+		return
+	}
+	data, err := os.ReadFile(h.pendingSpoolPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("Warning: failed to read pending results spool: %v", err)
+		}
+		return
+	}
+	var encoded [][]byte
+	if err := json.Unmarshal(data, &encoded); err != nil {
+		log.Printf("Warning: failed to parse pending results spool: %v", err)
+		return
+	}
+	var loaded []*clankv1.AgentMessage
+	for _, raw := range encoded {
+		if len(loaded) >= maxPendingResults {
+			break
+		}
+		msg := &clankv1.AgentMessage{}
+		if err := proto.Unmarshal(raw, msg); err != nil {
+			log.Printf("Warning: skipping corrupt spooled pending result: %v", err)
+			continue
+		}
+		loaded = append(loaded, msg)
+	}
+	if len(loaded) == 0 {
+		return
+	}
+	h.pendingMu.Lock()
+	h.pendingResults = append(loaded, h.pendingResults...)
+	if len(h.pendingResults) > maxPendingResults {
+		h.pendingResults = h.pendingResults[:maxPendingResults]
+	}
+	h.pendingMu.Unlock()
+	log.Printf("Loaded %d persisted pending result(s) from spool", len(loaded))
+}
+
 // queuePendingResult stores a message for retry on the next connection.
 func (h *CommandHandler) queuePendingResult(msg *clankv1.AgentMessage) {
 	h.pendingMu.Lock()
 	defer h.pendingMu.Unlock()
-	// Cap at 64 to prevent unbounded growth if agent stays disconnected
-	if len(h.pendingResults) < 64 {
+	// Cap at maxPendingResults to prevent unbounded growth if agent stays disconnected
+	if len(h.pendingResults) < maxPendingResults {
 		h.pendingResults = append(h.pendingResults, msg)
+		h.persistPendingResultsLocked()
 		log.Printf("Queued pending result (%d in queue)", len(h.pendingResults))
 	}
 }
@@ -259,9 +376,16 @@ func (h *CommandHandler) DrainPendingResults(stream grpcclient.ConnectStream) {
 				continue
 			}
 			log.Printf("Failed to send pending result on new stream: %v (re-queuing %d remaining)", err, len(results)-i)
-			for _, rem := range results[i:] {
-				h.queuePendingResult(rem)
+			h.pendingMu.Lock()
+			combined := make([]*clankv1.AgentMessage, 0, len(results[i:])+len(h.pendingResults))
+			combined = append(combined, results[i:]...)
+			combined = append(combined, h.pendingResults...)
+			if len(combined) > maxPendingResults {
+				combined = combined[:maxPendingResults]
 			}
+			h.pendingResults = combined
+			h.persistPendingResultsLocked()
+			h.pendingMu.Unlock()
 			return
 		} else {
 			// Log what we sent
@@ -270,15 +394,33 @@ func (h *CommandHandler) DrainPendingResults(stream grpcclient.ConnectStream) {
 			}
 		}
 	}
+
+	h.pendingMu.Lock()
+	h.persistPendingResultsLocked()
+	h.pendingMu.Unlock()
 }
 
-func (h *CommandHandler) markDeploymentSeen(deployID string) {
+// claimDeployment atomically checks whether deployID is already active or
+// within its post-completion dedup grace window, and claims it if not.
+// Opportunistically prunes expired entries so deploymentsSeen stays bounded.
+func (h *CommandHandler) claimDeployment(deployID string) bool {
 	h.deploymentsMu.Lock()
 	defer h.deploymentsMu.Unlock()
+
+	now := time.Now()
 	if h.deploymentsSeen == nil {
 		h.deploymentsSeen = make(map[string]time.Time)
 	}
-	h.deploymentsSeen[deployID] = time.Now().Add(detachedDeployTimeout)
+	for id, expiry := range h.deploymentsSeen {
+		if now.After(expiry) {
+			delete(h.deploymentsSeen, id)
+		}
+	}
+	if _, exists := h.deploymentsSeen[deployID]; exists {
+		return false
+	}
+	h.deploymentsSeen[deployID] = now.Add(detachedDeployTimeout)
+	return true
 }
 
 func (h *CommandHandler) isDeploymentSeen(deployID string) bool {
@@ -474,12 +616,11 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 	ctx, cancel := context.WithTimeout(ctx, detachedDeployTimeout)
 	defer cancel()
 
-	// Dedup: skip if we're already processing or recently processed this deployment.
-	if h.isDeploymentSeen(deployID) {
+	// Dedup: atomically claim this deployment ID, or skip if already active/recent.
+	if !h.claimDeployment(deployID) {
 		log.Printf("Skipping duplicate deploy command for deployment %s (already processing/completed)", deployID)
 		return
 	}
-	h.markDeploymentSeen(deployID)
 	defer h.clearDeploymentSeen(deployID)
 
 	// buildEffectivePort is set after the build phase if the auto-generated
@@ -1073,8 +1214,14 @@ func (h *CommandHandler) removeServiceContainers(ctx context.Context, cmd *clank
 }
 
 // updateDrainTimeout bounds how long an installed update waits for running work.
-// Variable so tests need not wait.
-var updateDrainTimeout = detachedDeployTimeout
+// updatePendingDrainTimeout bounds how long finishUpdate tries to flush queued
+// results before restarting. Variables so tests need not wait.
+var (
+	updateDrainTimeout        = detachedDeployTimeout
+	updatePendingDrainTimeout = 5 * time.Second
+	updatePendingDrainPoll    = 200 * time.Millisecond
+	updateAckFlushDelay       = 500 * time.Millisecond
+)
 
 // HandleUpdate downloads a new agent binary, replaces the current one, waits
 // for running work to finish, sends an ACK to the control plane, and shuts the
@@ -1175,11 +1322,45 @@ func (h *CommandHandler) finishUpdate(ctx context.Context, stream grpcclient.Con
 	// Send success ACK
 	h.sendUpdateResult(stream, newVersion, true, nil)
 
+	// Attempt to drain any pending results before restarting; anything left
+	// over remains safely persisted in the spool file for the new process.
+	h.drainPendingBeforeRestart(ctx, stream)
+
 	// Brief sleep to let the ACK flush on the wire
-	time.Sleep(500 * time.Millisecond)
+	if updateAckFlushDelay > 0 {
+		time.Sleep(updateAckFlushDelay)
+	}
 
 	log.Printf("Self-update to %s complete, shutting down for restart...", newVersion)
 	h.restart()
+}
+
+// drainPendingBeforeRestart attempts to flush pendingResults on stream,
+// retrying briefly up to updatePendingDrainTimeout in case the stream is
+// mid-reconnect.
+func (h *CommandHandler) drainPendingBeforeRestart(ctx context.Context, stream grpcclient.ConnectStream) {
+	if stream == nil || h.PendingResultCount() == 0 {
+		return
+	}
+	deadline := time.NewTimer(updatePendingDrainTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(updatePendingDrainPoll)
+	defer ticker.Stop()
+
+	for {
+		h.DrainPendingResults(stream)
+		if h.PendingResultCount() == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			log.Printf("[update] %d pending result(s) still queued after %s; leaving in spool for restart", h.PendingResultCount(), updatePendingDrainTimeout)
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // sendUpdateResult sends an UpdateResult message back to the control plane.
@@ -1382,7 +1563,24 @@ func (h *CommandHandler) HandleBackup(ctx context.Context, stream grpcclient.Con
 	var result *clankv1.BackupResult
 	if workDone, ok := h.work.begin(); ok {
 		defer workDone()
-		result = backup.NewExecutor(h.docker).Execute(ctx, cmd)
+		opCtx := ctx
+		var finishOp func()
+		var opErr error
+		if slug := cmd.GetServiceSlug(); slug != "" && !cmd.GetDeleteOnly() {
+			opCtx, finishOp, opErr = h.serviceOps.beginBackup(ctx, slug)
+		}
+		if opErr != nil {
+			result = &clankv1.BackupResult{
+				CommandId:    cmd.GetCommandId(),
+				BackupId:     cmd.GetBackupId(),
+				ErrorMessage: fmt.Sprintf("waiting for service %s operations: %v", cmd.GetServiceSlug(), opErr),
+			}
+		} else {
+			if finishOp != nil {
+				defer finishOp()
+			}
+			result = backup.NewExecutor(h.docker).Execute(opCtx, cmd)
+		}
 	} else {
 		result = &clankv1.BackupResult{
 			CommandId: cmd.GetCommandId(), BackupId: cmd.GetBackupId(), ErrorMessage: errRestarting.Error(),

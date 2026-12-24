@@ -18,7 +18,8 @@ const (
 	DefaultIdleTimeout   = 15 * time.Minute
 	DefaultMaxInputBytes = 64 * 1024
 
-	readChunkSize = 8 * 1024
+	readChunkSize  = 8 * 1024
+	inputQueueSize = 64
 
 	minCols     = 20
 	maxCols     = 500
@@ -42,12 +43,12 @@ type activeSession struct {
 	id        string
 	pty       *docker.PTYSession
 	idleTimer *time.Timer
+	inputCh   chan []byte
+	done      chan struct{}
 
 	mu       sync.Mutex
 	closed   bool
 	timedOut bool
-
-	writeMu sync.Mutex
 }
 
 func (s *activeSession) resetIdle(d time.Duration) {
@@ -73,6 +74,9 @@ func (s *activeSession) close(timedOut bool) {
 	}
 	timer := s.idleTimer
 	s.idleTimer = nil
+	if s.done != nil {
+		close(s.done)
+	}
 	s.mu.Unlock()
 
 	if timer != nil {
@@ -287,8 +291,10 @@ func (m *Manager) completeOpen(ctx context.Context, cmd *clankv1.PtyCommand, ses
 	}
 
 	sess := &activeSession{
-		id:  sessionID,
-		pty: ptySess,
+		id:      sessionID,
+		pty:     ptySess,
+		inputCh: make(chan []byte, inputQueueSize),
+		done:    make(chan struct{}),
 	}
 	if m.idleTimeout > 0 {
 		sess.idleTimer = time.AfterFunc(m.idleTimeout, func() {
@@ -303,7 +309,29 @@ func (m *Manager) completeOpen(ctx context.Context, cmd *clankv1.PtyCommand, ses
 		Ready:     true,
 	})
 
+	go m.writeLoop(sess)
 	go m.readLoop(sess)
+}
+
+func (m *Manager) writeLoop(sess *activeSession) {
+	for {
+		select {
+		case <-sess.done:
+			return
+		case data := <-sess.inputCh:
+			if sess.pty == nil || sess.pty.Conn == nil {
+				continue
+			}
+			_ = sess.pty.Conn.SetWriteDeadline(time.Now().Add(writeDeadline))
+			_, err := sess.pty.Conn.Write(data)
+			_ = sess.pty.Conn.SetWriteDeadline(time.Time{})
+			if err != nil {
+				log.Printf("[pty] Write failed for session %s: %v", sess.id, err)
+				m.closeSession(sess.id, false)
+				return
+			}
+		}
+	}
 }
 
 func (m *Manager) handleInput(cmd *clankv1.PtyCommand) {
@@ -327,19 +355,22 @@ func (m *Manager) handleInput(cmd *clankv1.PtyCommand) {
 		return
 	}
 
-	sess.writeMu.Lock()
-	if sess.pty.Conn != nil {
-		_ = sess.pty.Conn.SetWriteDeadline(time.Now().Add(writeDeadline))
-		_, err := sess.pty.Conn.Write(data)
-		_ = sess.pty.Conn.SetWriteDeadline(time.Time{})
-		if err != nil {
-			sess.writeMu.Unlock()
-			log.Printf("[pty] Write failed for session %s: %v", sessionID, err)
-			m.closeSession(sessionID, false)
-			return
-		}
+	select {
+	case <-sess.done:
+		return
+	default:
 	}
-	sess.writeMu.Unlock()
+
+	buf := make([]byte, len(data))
+	copy(buf, data)
+	select {
+	case <-sess.done:
+		return
+	case sess.inputCh <- buf:
+	default:
+		log.Printf("[pty] Input queue full for session %s; dropping %d bytes", sessionID, len(buf))
+		m.emitError(sessionID, "PTY input buffer full; input dropped", false)
+	}
 }
 
 func (m *Manager) handleResize(ctx context.Context, cmd *clankv1.PtyCommand) {
