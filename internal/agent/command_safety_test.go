@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
+	"github.com/clankhost/clank-agent/internal/grpcclient"
 )
 
 const twoProjectContainers = `[
@@ -209,6 +211,21 @@ func TestCommandsAreRefusedWhileRestarting(t *testing.T) {
 		}
 	}
 }
+
+// A saved refusal would be sent after the restart, when the server has already
+// been given the deploy again.
+func TestDeployRefusalIsNotSavedForLater(t *testing.T) {
+	h := &CommandHandler{}
+	h.work.close()
+	h.HandleDeploy(context.Background(), brokenStream{}, &clankv1.DeployCommand{DeploymentId: "d1"})
+	if n := h.PendingResultCount(); n != 0 {
+		t.Fatalf("saved %d results, want none", n)
+	}
+}
+
+type brokenStream struct{ grpcclient.ConnectStream }
+
+func (brokenStream) Send(*clankv1.AgentMessage) error { return errors.New("stream closed") }
 
 func TestUpdateRestartsOnlyAfterRunningWork(t *testing.T) {
 	restarted := make(chan struct{})
