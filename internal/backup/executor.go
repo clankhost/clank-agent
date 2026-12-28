@@ -399,6 +399,14 @@ func (e *Executor) runDumpViaHelper(ctx context.Context, cmd *clankv1.BackupComm
 			"--",
 			backupRoot, serviceSlug, tmpPath, outPath,
 		}
+		if user, toolsEnv := mongoAuth(envVars); user != "" {
+			env = toolsEnv
+			command = []string{
+				`mkdir -p -- "$1" && ` + writeMongoConfig + ` && mongodump --host "$2" ` + mongoAuthFlags + `"$5" --archive="$3" && mv -f -- "$3" "$4" || { rc=$?; rm -f -- "$3"; exit "$rc"; }`,
+				"--",
+				backupRoot, serviceSlug, tmpPath, outPath, user,
+			}
+		}
 
 	default:
 		return 0, fmt.Errorf("unsupported database type: %s", dbType)

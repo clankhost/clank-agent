@@ -101,11 +101,11 @@ func TestOffsiteUploadSuccessAddsMarkerAndStreamsValidGzip(t *testing.T) {
 		BackupType:    "database",
 		DatabaseType:  "postgres",
 		EnvVars: map[string]string{
-			"POSTGRES_USER":            "app",
-			"POSTGRES_DB":              "appdb",
-			"POSTGRES_PASSWORD":        "pw123",
-			envOffsiteUploadURL:        uploadURL,
-			"__CLANK_INTERNAL_SECRET":  "must-not-leak",
+			"POSTGRES_USER":           "app",
+			"POSTGRES_DB":             "appdb",
+			"POSTGRES_PASSWORD":       "pw123",
+			envOffsiteUploadURL:       uploadURL,
+			"__CLANK_INTERNAL_SECRET": "must-not-leak",
 		},
 	})
 
@@ -267,6 +267,19 @@ func TestRestoreDatabasePostgresMySQLMongo(t *testing.T) {
 			wantImage:       "mongo:7",
 			wantCmdContains: `mongorestore --host "$1" --archive="$2" --drop`,
 			wantArgs:        []string{"mydb", "/backups/myproj/mydb/bkp-1/dump.archive"},
+		},
+		{
+			name:   "mongo with a login",
+			dbType: "mongo",
+			envVars: map[string]string{
+				"MONGO_INITDB_ROOT_USERNAME": "admin",
+				"MONGO_INITDB_ROOT_PASSWORD": `p"w'd: $x`,
+			},
+			wantImage:       "mongo:7",
+			wantEnvKey:      "MONGO_TOOLS_CONFIG",
+			wantEnvVal:      `password: "p\"w'd: $x"`,
+			wantCmdContains: writeMongoConfig + ` && mongorestore --host "$1" ` + mongoAuthFlags + `"$3" --archive="$2" --drop`,
+			wantArgs:        []string{"mydb", "/backups/myproj/mydb/bkp-1/dump.archive", "admin"},
 		},
 	}
 

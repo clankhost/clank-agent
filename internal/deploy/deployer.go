@@ -85,7 +85,7 @@ type dbHealthcheck struct {
 
 var dbHealthchecks = []dbHealthcheck{
 	{
-		prefixes:    []string{"postgres:", "library/postgres:", "docker.io/library/postgres:"},
+		prefixes:    []string{"postgres:", "library/postgres:", "docker.io/library/postgres:", "pgvector/pgvector:", "docker.io/pgvector/pgvector:"},
 		test:        []string{"CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"},
 		interval:    3 * time.Second,
 		timeout:     3 * time.Second,
@@ -121,6 +121,10 @@ var dbHealthchecks = []dbHealthcheck{
 // matchDBHealthcheck returns the healthcheck config for a known database image, or nil.
 func matchDBHealthcheck(imageTag string) *dbHealthcheck {
 	tag := strings.ToLower(imageTag)
+	// Templates are pulled from Clank's mirror: <registry>/clank/templates/<image>.
+	if _, name, ok := strings.Cut(tag, "/clank/templates/"); ok {
+		tag = name
+	}
 	for i := range dbHealthchecks {
 		for _, prefix := range dbHealthchecks[i].prefixes {
 			if strings.HasPrefix(tag, prefix) {
