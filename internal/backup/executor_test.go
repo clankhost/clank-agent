@@ -49,14 +49,14 @@ type fakeDockerManager struct {
 	volumeUsers    []string // running containers that mount the service's volumes
 	serviceCalls   []string // stops and starts of those containers
 
-	removed        map[string]bool
-	waitFn         func(containerID string, opts docker.RunOpts) (int64, error)
-	copyFromData   []byte
-	copyFromErr    error
-	copyFromPaths  []string
-	copyToData     []byte
-	copyToPaths    []string
-	copyToErr      error
+	removed       map[string]bool
+	waitFn        func(containerID string, opts docker.RunOpts) (int64, error)
+	copyFromData  []byte
+	copyFromErr   error
+	copyFromPaths []string
+	copyToData    []byte
+	copyToPaths   []string
+	copyToErr     error
 }
 
 func (f *fakeDockerManager) ImageExists(ctx context.Context, image string) (bool, error) {
@@ -482,6 +482,38 @@ func TestDatabaseBackupNoDoubleDumpAndNoShellInjection(t *testing.T) {
 	}
 	if !strings.Contains(dumpHelper.Command[0], "pg_dump --clean --if-exists") {
 		t.Fatalf("expected pg_dump --clean --if-exists in Command[0], got %q", dumpHelper.Command[0])
+	}
+}
+
+func TestMongoBackupLogsInWithoutExposingPassword(t *testing.T) {
+	dm := &fakeDockerManager{imagePresent: true, logStdout: "4096\n"}
+	executor := newExecutor(dm, newHelperImageCoordinator(), time.Second)
+
+	res := executor.Execute(context.Background(), &clankv1.BackupCommand{
+		CommandId:     "cmd-mongo",
+		BackupId:      "bkp-1",
+		ProjectSlug:   "proj-1",
+		ServiceSlug:   "db-1",
+		ContainerName: "clank-db-1",
+		BackupType:    "database",
+		DatabaseType:  "mongo",
+		EnvVars: map[string]string{
+			"MONGO_INITDB_ROOT_USERNAME": "admin",
+			"MONGO_INITDB_ROOT_PASSWORD": "s3cret",
+		},
+	})
+	if !res.GetSuccess() {
+		t.Fatalf("Execute() failed: %s", res.GetErrorMessage())
+	}
+	helper := dm.containers()[0]
+	if got := helper.Env["MONGO_TOOLS_CONFIG"]; got != `password: "s3cret"` {
+		t.Fatalf("MONGO_TOOLS_CONFIG = %q", got)
+	}
+	if strings.Contains(strings.Join(helper.Command, " "), "s3cret") {
+		t.Fatalf("password must not appear in the command: %v", helper.Command)
+	}
+	if !strings.Contains(helper.Command[0], mongoAuthFlags+`"$5"`) || helper.Command[6] != "admin" {
+		t.Fatalf("expected the dump to log in as admin, got %v", helper.Command)
 	}
 }
 

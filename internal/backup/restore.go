@@ -151,6 +151,14 @@ func (e *Executor) restoreDatabase(ctx context.Context, cmd *clankv1.BackupComma
 			"--",
 			serviceSlug, dumpPath,
 		}
+		if user, toolsEnv := mongoAuth(envVars); user != "" {
+			env = toolsEnv
+			command = []string{
+				writeMongoConfig + ` && mongorestore --host "$1" ` + mongoAuthFlags + `"$3" --archive="$2" --drop`,
+				"--",
+				serviceSlug, dumpPath, user,
+			}
+		}
 
 	default:
 		return fmt.Errorf("unsupported database type: %s", dbType)
