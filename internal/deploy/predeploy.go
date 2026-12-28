@@ -93,6 +93,9 @@ func (d *Deployer) runPreDeploy(ctx context.Context, opts DeployOpts, name strin
 	}()
 
 	exitCode, waitErr := d.docker.WaitContainer(runCtx, id)
+	if waitErr != nil {
+		stopLogs() // the container may still be running
+	}
 	select {
 	case <-logsDone:
 	case <-time.After(preDeployLogGrace):

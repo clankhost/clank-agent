@@ -18,7 +18,6 @@ import (
 type preDeployDocker struct {
 	*fakeReplicaDocker
 	run     []docker.RunOpts
-	removed []string
 	exit    int64
 	hang    bool
 	waitErr error
@@ -26,6 +25,11 @@ type preDeployDocker struct {
 }
 
 func (p *preDeployDocker) RunContainer(ctx context.Context, opts docker.RunOpts) (string, error) {
+	for _, c := range p.containers {
+		if c.Name == opts.Name {
+			return "", errors.New("name is already in use")
+		}
+	}
 	p.run = append(p.run, opts)
 	return p.fakeReplicaDocker.RunContainer(ctx, opts)
 }
@@ -33,9 +37,6 @@ func (p *preDeployDocker) RunContainer(ctx context.Context, opts docker.RunOpts)
 func (p *preDeployDocker) StopAndRemove(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if c, ok := p.containers[id]; ok {
-		p.removed = append(p.removed, c.Name)
 	}
 	return p.fakeReplicaDocker.StopAndRemove(ctx, id)
 }
@@ -60,13 +61,14 @@ func TestPreDeployCommand(t *testing.T) {
 	ip, port, srv := startHealthTestServer(t)
 	const (
 		old = "clank-api-old00000"
-		pre = "clank-api-predeploy-dep12345"
+		pre = "clank-alpha-api-predeploy-dep12345"
 	)
 
 	for _, tc := range []struct {
 		name     string
 		replicas string
-		existing []string // besides the old version
+		leftover bool // a pre-deploy container of an earlier attempt exists
+		recreate bool // the service has a volume
 		setup    func(*preDeployDocker, context.CancelFunc)
 		wantRuns int // containers started, the pre-deploy one included
 		wantErr  string
@@ -89,12 +91,24 @@ func TestPreDeployCommand(t *testing.T) {
 			name: "Docker error", wantRuns: 1, wantErr: "daemon gone",
 			setup: func(p *preDeployDocker, _ context.CancelFunc) { p.waitErr = errors.New("daemon gone") },
 		},
-		{name: "left over from an earlier attempt", existing: []string{pre}, wantRuns: 2},
+		{name: "left over from an earlier attempt", leftover: true, wantRuns: 2},
+		{name: "recreate", recreate: true, wantRuns: 2},
+		{
+			name: "failed recreate", recreate: true, wantRuns: 1, wantErr: "failed with exit code 3",
+			setup: func(p *preDeployDocker, _ context.CancelFunc) { p.exit = 3 },
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			fake := &preDeployDocker{fakeReplicaDocker: newStrictDocker(ip, append(tc.existing, old)...).fakeReplicaDocker}
+			fake := &preDeployDocker{fakeReplicaDocker: newStrictDocker(ip, old).fakeReplicaDocker}
+			if tc.leftover {
+				fake.containers["leftover"] = docker.ContainerRef{ID: "leftover", Name: pre, State: "running"}
+			}
+			var volumes []docker.VolumeMount
+			if tc.recreate {
+				volumes = []docker.VolumeMount{{Name: "clank-api-data", MountPath: "/data"}}
+			}
 			if tc.setup != nil {
 				tc.setup(fake, cancel)
 			}
@@ -108,6 +122,7 @@ func TestPreDeployCommand(t *testing.T) {
 			_, err := d.Deploy(ctx, DeployOpts{
 				DeploymentID: "dep12345", ServiceSlug: "api", ImageTag: "clank-api:new", Port: port, Env: env,
 				HealthConfig:     HealthConfig{Path: "/health", Retries: 1, TimeoutSeconds: 2},
+				ProjectNetwork: "clank-project-alpha", Volumes: volumes, CPULimit: 0.5, MemoryLimitMB: 256,
 				PreDeployCommand: "migrate up", PreDeployTimeout: 50 * time.Millisecond,
 				OnLog: func(line string) { logs = append(logs, line) },
 			}, func(string, string, string, string) {})
@@ -121,7 +136,9 @@ func TestPreDeployCommand(t *testing.T) {
 			got := fake.run[0]
 			if got.Name != pre || !slices.Equal(got.Command, []string{"/bin/sh", "-c", "migrate up"}) ||
 				!slices.Equal(got.Entrypoint, []string{""}) || got.RestartPolicy != container.RestartPolicyDisabled ||
-				got.Env["DATABASE_URL"] != "db" || got.Image != "clank-api:new" || got.Network != fake.run[len(fake.run)-1].Network {
+				got.Env["DATABASE_URL"] != "db" || got.Image != "clank-api:new" ||
+				got.Network != "clank-project-alpha" || !slices.Equal(got.Volumes, volumes) ||
+				got.CPULimit != 0.5 || got.MemoryLimitMB != 256 {
 				t.Errorf("pre-deploy container = %+v", got)
 			}
 			for _, label := range []string{"clank.managed", "clank.service_slug", "traefik.enable"} {

@@ -578,7 +578,17 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 
 	workDone, ok := h.work.begin()
 	if !ok {
-		h.sendDeployFailed(stream, deployID, fmt.Sprintf("Deploy failed: %v", errRestarting))
+		// Not queued if it can't be sent: after the restart it would refuse a
+		// deploy that this server has by then been given again.
+		if err := stream.Send(&clankv1.AgentMessage{Payload: &clankv1.AgentMessage_DeployProgress{
+			DeployProgress: &clankv1.DeployProgress{
+				DeploymentId: deployID,
+				Status:       "failed",
+				Message:      fmt.Sprintf("Deploy failed: %v", errRestarting),
+			},
+		}}); err != nil {
+			log.Printf("Failed to refuse deploy %s while restarting: %v", deployID, err)
+		}
 		return
 	}
 	defer workDone()
