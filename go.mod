@@ -1,6 +1,6 @@
 module github.com/clankhost/clank-agent
 
-go 1.26.6
+go 1.26.12
 
 require (
 	github.com/docker/docker v28.5.2+incompatible
@@ -55,7 +55,7 @@ require (
 	go.opentelemetry.io/otel/sdk v1.48.0 // indirect
 	go.opentelemetry.io/otel/sdk/metric v1.48.0 // indirect
 	go.opentelemetry.io/otel/trace v1.48.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
