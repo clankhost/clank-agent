@@ -111,7 +111,7 @@ func SendHeartbeat(stream ConnectStream, info *sysinfo.Info, containers []sysinf
 					TailscaleIp:           info.TailscaleIP,
 					TailscaleHostname:     info.TailscaleHostname,
 					TailscaleCliAvailable: info.TailscaleCLIAvailable,
-					Capabilities:          []string{"credential_rotation_v1", "pty"},
+					Capabilities:          []string{"credential_rotation_v1", "pre_deploy", "pty"},
 				},
 				Containers: protoContainers,
 			},

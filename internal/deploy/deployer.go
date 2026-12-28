@@ -164,6 +164,8 @@ type DockerClient interface {
 	GetStartupLogs(ctx context.Context, containerID string, tailLines int) (string, error)
 	StopAndRemove(ctx context.Context, containerID string) error
 	VolumeExists(ctx context.Context, name string) (bool, error)
+	WaitContainer(ctx context.Context, containerID string) (int64, error)
+	FollowOutput(ctx context.Context, containerID string, onLine func(string)) error
 }
 
 type serviceImagePruner interface {
@@ -260,6 +262,11 @@ type DeployOpts struct {
 	// also set it with the __CLANK_PRIVATE control env var.
 	Private bool
 	OnLog   func(string) // Optional: streams deploy log lines to UI
+
+	// PreDeployCommand runs once, before any running container is touched.
+	// Its failure ends the deploy. Empty means none.
+	PreDeployCommand string
+	PreDeployTimeout time.Duration
 }
 
 // HealthConfig mirrors the proto HealthCheckConfig.
@@ -882,6 +889,30 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		log.Printf("Ensuring volume ownership for %d mount(s)", len(opts.Volumes))
 		if err := d.docker.EnsureVolumeOwnership(ctx, opts.ImageTag, opts.Volumes); err != nil {
 			log.Printf("Warning: volume ownership fix failed: %v", err)
+		}
+	}
+
+	if opts.PreDeployCommand != "" && !alreadyDeployed(oldContainers, containerName) {
+		// No clank.managed or clank.service_slug: it must not be reported,
+		// routed to or swept as a container of the service.
+		preLabels := map[string]string{"clank.pre_deploy": opts.DeploymentID}
+		for _, key := range []string{"clank.service_id", "clank.project_network"} {
+			if v := labels[key]; v != "" {
+				preLabels[key] = v
+			}
+		}
+		name := fmt.Sprintf("%s-predeploy-%s", ns, shortID(opts.DeploymentID, 8))
+		if err := d.runPreDeploy(ctx, opts, name, docker.RunOpts{
+			Image:         opts.ImageTag,
+			Env:           opts.Env,
+			Port:          effectivePort,
+			Labels:        preLabels,
+			Network:       primaryNetwork,
+			CPULimit:      cpuLimit,
+			MemoryLimitMB: memoryLimitMB,
+			Volumes:       opts.Volumes,
+		}); err != nil {
+			return result, err
 		}
 	}
 

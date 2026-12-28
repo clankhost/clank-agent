@@ -7,7 +7,9 @@ import (
 )
 
 // errRestarting is reported for commands that arrive after a self-update was
-// installed, while the agent waits to restart.
+// installed, while the agent waits to restart. The control plane recognises the
+// text (_AGENT_RESTARTING_MESSAGE in control_service.py) and sends refused
+// deploys again after the restart, so keep the two in step.
 var errRestarting = errors.New("the agent is restarting to apply an update, try again shortly")
 
 // workTracker counts commands that must not be interrupted by a restart. The

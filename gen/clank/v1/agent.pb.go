@@ -1881,9 +1881,16 @@ type DeployCommand struct {
 	// User-provided Dockerfiles in the repo always take priority.
 	GeneratedDockerfile string `protobuf:"bytes,22,opt,name=generated_dockerfile,json=generatedDockerfile,proto3" json:"generated_dockerfile,omitempty"`
 	// Bypass the Docker disk guard only. Other hard failures still block deploy.
-	Force         bool `protobuf:"varint,23,opt,name=force,proto3" json:"force,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Force bool `protobuf:"varint,23,opt,name=force,proto3" json:"force,omitempty"`
+	// Release command (e.g. database migrations) to run once in a one-off
+	// container of the new image before any running container is touched. A
+	// failure ends the deploy. Only sent to agents with the "pre_deploy"
+	// capability; older ones would silently skip it.
+	PreDeployCommand string `protobuf:"bytes,24,opt,name=pre_deploy_command,json=preDeployCommand,proto3" json:"pre_deploy_command,omitempty"`
+	// Maximum run time of pre_deploy_command in seconds.
+	PreDeployTimeoutSeconds int32 `protobuf:"varint,25,opt,name=pre_deploy_timeout_seconds,json=preDeployTimeoutSeconds,proto3" json:"pre_deploy_timeout_seconds,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *DeployCommand) Reset() {
@@ -2075,6 +2082,20 @@ func (x *DeployCommand) GetForce() bool {
 		return x.Force
 	}
 	return false
+}
+
+func (x *DeployCommand) GetPreDeployCommand() string {
+	if x != nil {
+		return x.PreDeployCommand
+	}
+	return ""
+}
+
+func (x *DeployCommand) GetPreDeployTimeoutSeconds() int32 {
+	if x != nil {
+		return x.PreDeployTimeoutSeconds
+	}
+	return 0
 }
 
 // A named Docker volume mount for persistent storage.
@@ -4007,7 +4028,7 @@ const file_clank_v1_agent_proto_rawDesc = "" +
 	"\tsignature\x18\x05 \x01(\tR\tsignature\"N\n" +
 	"\fTunnelConfig\x12!\n" +
 	"\ftunnel_token\x18\x01 \x01(\tR\vtunnelToken\x12\x1b\n" +
-	"\ttunnel_id\x18\x02 \x01(\tR\btunnelId\"\x94\b\n" +
+	"\ttunnel_id\x18\x02 \x01(\tR\btunnelId\"\xff\b\n" +
 	"\rDeployCommand\x12#\n" +
 	"\rdeployment_id\x18\x01 \x01(\tR\fdeploymentId\x12!\n" +
 	"\fservice_slug\x18\x02 \x01(\tR\vserviceSlug\x12\x1b\n" +
@@ -4032,7 +4053,9 @@ const file_clank_v1_agent_proto_rawDesc = "" +
 	"\rregistry_auth\x18\x14 \x01(\tR\fregistryAuth\x122\n" +
 	"\x15build_timeout_seconds\x18\x15 \x01(\x05R\x13buildTimeoutSeconds\x121\n" +
 	"\x14generated_dockerfile\x18\x16 \x01(\tR\x13generatedDockerfile\x12\x14\n" +
-	"\x05force\x18\x17 \x01(\bR\x05force\x1a:\n" +
+	"\x05force\x18\x17 \x01(\bR\x05force\x12,\n" +
+	"\x12pre_deploy_command\x18\x18 \x01(\tR\x10preDeployCommand\x12;\n" +
+	"\x1apre_deploy_timeout_seconds\x18\x19 \x01(\x05R\x17preDeployTimeoutSeconds\x1a:\n" +
 	"\fEnvVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"@\n" +

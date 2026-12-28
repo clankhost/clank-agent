@@ -66,6 +66,14 @@ func (f *fakeDeployDocker) VolumeExists(ctx context.Context, name string) (bool,
 	return false, nil
 }
 
+func (f *fakeDeployDocker) WaitContainer(ctx context.Context, containerID string) (int64, error) {
+	return 0, nil
+}
+
+func (f *fakeDeployDocker) FollowOutput(ctx context.Context, containerID string, onLine func(string)) error {
+	return nil
+}
+
 func (f *fakeDeployDocker) FindTraefikContainer(ctx context.Context) string { return "" }
 
 func (f *fakeDeployDocker) HasACME(ctx context.Context) (bool, error) { return true, nil }

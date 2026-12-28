@@ -880,6 +880,8 @@ func (h *CommandHandler) HandleDeploy(ctx context.Context, stream grpcclient.Con
 		CompanionSlugs:   cmd.GetCompanionSlugs(),
 		RegistryAuth:     registryAuth,
 		OnLog:            buildLog,
+		PreDeployCommand: cmd.GetPreDeployCommand(),
+		PreDeployTimeout: time.Duration(cmd.GetPreDeployTimeoutSeconds()) * time.Second,
 	}, func(status, message, containerID, containerName string) {
 		sendProgress(status, message, containerID, containerName, imageTag, gitSHA)
 	})
