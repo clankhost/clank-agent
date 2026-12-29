@@ -1663,6 +1663,9 @@ func (d *Deployer) deployMultiReplica(
 					break
 				}
 			}
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			if !opened {
 				if logs, logErr := d.docker.GetStartupLogs(ctx, rep.id, 100); logErr == nil {
 					result.StartupLogs = logs
