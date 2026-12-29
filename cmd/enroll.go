@@ -135,6 +135,7 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 		RegistryUsername:      resp.RegistryUsername,
 		RegistryPassword:      resp.RegistryPassword,
 	}
+	keepLocalSettings(cfg, configDir)
 	if err := agent.SaveConfig(configDir, cfg); err != nil {
 		return fmt.Errorf("saving config: %w", err)
 	}
@@ -150,6 +151,18 @@ func runEnroll(cmd *cobra.Command, args []string) error {
 	fmt.Println("To watch logs:")
 	fmt.Println("  journalctl -u clank-agent -f")
 	return nil
+}
+
+// keepLocalSettings carries over what the control plane does not send again when
+// the same server is enrolled a second time.
+func keepLocalSettings(cfg *agent.Config, configDir string) {
+	old, err := agent.LoadConfig(configDir)
+	if err != nil || old == nil || old.ServerID != cfg.ServerID {
+		return
+	}
+	cfg.TunnelToken = old.TunnelToken
+	cfg.TunnelID = old.TunnelID
+	cfg.MaxConcurrentBuilds = old.MaxConcurrentBuilds
 }
 
 func init() {
