@@ -1337,6 +1337,9 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 
 			proto := docker.ProbePort(ctx, ip, effectivePort)
 			if proto == "http" || (proto == "tcp" && injectedHealthcheck == nil) {
+				if !d.portStaysOpen(ctx, ip, effectivePort) {
+					continue // the checks above decide whether the app crashed
+				}
 				waited := time.Since(waitStart).Round(time.Second)
 				log.Printf("Port %d now responding (%s) after %s", effectivePort, proto, waited)
 				promote()
@@ -1655,7 +1658,7 @@ func (d *Deployer) deployMultiReplica(
 					return result, fmt.Errorf("replica %d/%d (%s) exited during startup (exit code %d)", idx+1, replicas, rep.name, ci2.ExitCode)
 				}
 				proto := docker.ProbePort(ctx, rep.ip, effectivePort)
-				if proto == "http" || proto == "tcp" {
+				if (proto == "http" || proto == "tcp") && d.portStaysOpen(ctx, rep.ip, effectivePort) {
 					opened = true
 					break
 				}
@@ -1809,6 +1812,23 @@ func (d *Deployer) startupProbeEvery() time.Duration {
 		return d.startupProbeInterval
 	}
 	return time.Second
+}
+
+// portStaysOpen reports whether a port that just opened still answers on the
+// next checks. An app can open its port and crash a moment later, and going live
+// on the first answer would replace a working version with it.
+func (d *Deployer) portStaysOpen(ctx context.Context, ip string, port int) bool {
+	for range startupPasses - 1 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(d.startupProbeEvery()):
+		}
+		if proto := docker.ProbePort(ctx, ip, port); proto != "http" && proto != "tcp" {
+			return false
+		}
+	}
+	return true
 }
 
 // waitStartupGrace waits up to hc.StartupGraceSeconds for the app to become

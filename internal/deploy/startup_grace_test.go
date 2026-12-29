@@ -156,3 +156,21 @@ func TestStartupGraceIsNotExtendedByAHangingCheck(t *testing.T) {
 		t.Fatalf("ready=%v after %s, want about 1s", ready, took)
 	}
 }
+
+// An app that opens its port and then crashes must not go live.
+func TestPortStaysOpenNoticesACrash(t *testing.T) {
+	ip, port, _ := startSequenceServer(t, 200)
+	if !graceDeployer().portStaysOpen(context.Background(), ip, port) {
+		t.Fatal("a steady port was reported as closed")
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	crashed := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	if graceDeployer().portStaysOpen(context.Background(), "127.0.0.1", crashed) {
+		t.Fatal("a port that closed again was reported as open")
+	}
+}
