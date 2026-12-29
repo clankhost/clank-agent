@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 
 	"github.com/clankhost/clank-agent/internal/docker"
 )
@@ -22,7 +22,7 @@ func TestContainerStatsReadsBodyArrivingAfterHeaders(t *testing.T) {
 		_, _ = w.Write([]byte(`{"memory_stats":{"usage":1024}}`))
 	}))
 	defer srv.Close()
-	cli, err := client.NewClientWithOpts(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithVersion("1.45"))
+	cli, err := client.New(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithAPIVersion("1.45"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestCollectFansOutContainerStatsInParallel(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cli, err := client.NewClientWithOpts(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithVersion("1.45"))
+	cli, err := client.New(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithAPIVersion("1.45"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,11 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/moby/moby/client"
 	"io"
 	"regexp"
-
-	dockertypes "github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/build"
 )
 
 const (
@@ -79,7 +77,7 @@ func retentionCanaryBuildContext() (io.Reader, error) {
 func validateRetentionCanaryIdentity(
 	canaryID string,
 	imageRef string,
-	inspect dockertypes.ImageInspect,
+	inspect client.ImageInspectResult,
 ) (*RetentionCanaryImage, error) {
 	expectedRef, err := expectedRetentionCanaryRef(canaryID)
 	if err != nil || imageRef != expectedRef {
@@ -134,7 +132,7 @@ func (m *Manager) CreateRetentionCanary(
 	response, err := m.cli.ImageBuild(
 		ctx,
 		contextReader,
-		build.ImageBuildOptions{
+		client.ImageBuildOptions{
 			Tags:        []string{imageRef},
 			Dockerfile:  "Dockerfile",
 			NoCache:     true,
@@ -168,7 +166,7 @@ func (m *Manager) CreateRetentionCanary(
 		}
 	}
 
-	inspect, _, err := m.cli.ImageInspectWithRaw(ctx, imageRef)
+	inspect, err := m.cli.ImageInspect(ctx, imageRef)
 	if err != nil {
 		return nil, fmt.Errorf("retention canary identity verification failed")
 	}

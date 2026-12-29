@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/network"
 )
 
 func TestProbePortDoesNotFollowRedirects(t *testing.T) {
@@ -50,17 +50,39 @@ func TestVolumeExists(t *testing.T) {
 	}
 }
 
+func mustPortBindings(t *testing.T, bindIPs []string) network.PortMap {
+	t.Helper()
+	ports, err := traefikPortBindings(bindIPs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ports
+}
+
+func TestEnsureTraefikRefusesBadAddressBeforeTouchingTheOldProxy(t *testing.T) {
+	mgr := newTestDockerManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	if err := mgr.EnsureTraefik(context.Background(), []string{"not-an-ip"}); err == nil {
+		t.Fatal("an invalid bind address was accepted")
+	}
+}
+
 func TestMissingBindIP(t *testing.T) {
-	lanOnly := traefikPortBindings([]string{"10.0.0.5"})
+	lanOnly := mustPortBindings(t, []string{"10.0.0.5"})
 	for _, tc := range []struct {
 		name     string
-		bindings nat.PortMap
+		bindings network.PortMap
 		want     []string
 		missing  string
 	}{
 		{"covered", lanOnly, []string{"10.0.0.5"}, ""},
 		{"public address missing", lanOnly, []string{"203.0.113.7", "10.0.0.5"}, "203.0.113.7"},
-		{"all interfaces", traefikPortBindings(nil), []string{"203.0.113.7"}, ""},
+		{"all interfaces", mustPortBindings(t, nil), []string{"203.0.113.7"}, ""},
 		{"unknown bindings", nil, []string{"203.0.113.7"}, ""},
 		{"nothing required", lanOnly, nil, ""},
 	} {
@@ -91,18 +113,18 @@ func TestEnsureTraefikAddsPublicBindIP(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"Id":         "traefik-old",
 						"State":      map[string]any{"Running": true},
-						"HostConfig": map[string]any{"PortBindings": traefikPortBindings([]string{"10.0.0.5"})},
+						"HostConfig": map[string]any{"PortBindings": mustPortBindings(t, []string{"10.0.0.5"})},
 						"Config":     map[string]any{"Cmd": []string{traefikACMEChallenge, traefikACMEStorage}},
 						"Mounts":     []map[string]any{{"Destination": "/acme"}},
 					})
 				case strings.HasSuffix(path, "/containers/create"):
 					var body struct {
-						HostConfig struct{ PortBindings nat.PortMap }
+						HostConfig struct{ PortBindings network.PortMap }
 					}
 					_ = json.NewDecoder(r.Body).Decode(&body)
 					var ips []string
-					for _, b := range body.HostConfig.PortBindings["443/tcp"] {
-						ips = append(ips, b.HostIP)
+					for _, b := range body.HostConfig.PortBindings[httpsPort] {
+						ips = append(ips, b.HostIP.String())
 					}
 					created = append(created, strings.Join(ips, ","))
 					w.WriteHeader(http.StatusCreated)

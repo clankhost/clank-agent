@@ -11,7 +11,7 @@ import (
 )
 
 func TestTraefikContainerConfig_IncludesACMEAndMount(t *testing.T) {
-	cfg, hostCfg, netCfg := traefikContainerConfig(traefikPortBindings(nil))
+	cfg, hostCfg, netCfg := traefikContainerConfig(mustPortBindings(t, nil))
 
 	if !slices.Contains(cfg.Cmd, traefikACMEChallenge) {
 		t.Fatalf("expected Cmd to contain %q, got %v", traefikACMEChallenge, cfg.Cmd)

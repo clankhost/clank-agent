@@ -62,6 +62,8 @@ func (d *singletonDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"Id":"` + d.localImage + `"}`))
+	case r.Method == http.MethodGet && strings.Contains(path, "/networks/"):
+		w.WriteHeader(http.StatusNotFound)
 	case strings.HasSuffix(path, "/networks/create"):
 		_, _ = w.Write([]byte(`{"Id":"net"}`))
 	case strings.HasSuffix(path, "/containers/old/stop"):

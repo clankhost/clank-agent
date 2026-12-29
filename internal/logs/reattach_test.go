@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 
 	"github.com/clankhost/clank-agent/internal/docker"
 )
@@ -74,7 +74,7 @@ func TestReattachShipsEachLineOnce(t *testing.T) {
 	daemon := &fakeLogDaemon{state: "running"}
 	srv := httptest.NewServer(daemon)
 	defer srv.Close()
-	cli, err := client.NewClientWithOpts(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithVersion("1.45"))
+	cli, err := client.New(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithAPIVersion("1.45"))
 	if err != nil {
 		t.Fatal(err)
 	}

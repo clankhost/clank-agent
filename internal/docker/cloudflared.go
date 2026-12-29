@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
 )
 
 const (
@@ -68,7 +68,7 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 	}
 	sameToken, runningImage := false, ""
 	if id != "" {
-		inspect, err := m.cli.ContainerInspect(ctx, id)
+		inspect, err := m.inspectContainer(ctx, id)
 		if err != nil {
 			return fmt.Errorf("inspecting cloudflared: %w", err)
 		}
@@ -84,7 +84,7 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 		return fmt.Errorf("pulling cloudflared image: %w", err)
 	}
 	if sameToken {
-		latest, _, err := m.cli.ImageInspectWithRaw(ctx, cloudflaredImage)
+		latest, err := m.cli.ImageInspect(ctx, cloudflaredImage)
 		if err != nil || latest.ID == runningImage {
 			log.Println("Cloudflared already running with the current token and image")
 			return nil
@@ -102,7 +102,7 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 	}
 	// Also force-remove by name in case an orphan container exists without
 	// the expected label (e.g. from a previous crash or manual creation).
-	_ = m.cli.ContainerRemove(ctx, cloudflaredContainerName, container.RemoveOptions{Force: true})
+	_ = m.forceRemoveContainer(ctx, cloudflaredContainerName)
 	time.Sleep(1 * time.Second)
 
 	log.Println("Starting cloudflared...")
@@ -124,13 +124,13 @@ func (m *Manager) EnsureCloudflared(ctx context.Context, tunnelToken string) err
 		LogConfig:     defaultLogConfig(),
 	}
 
-	resp, err := m.cli.ContainerCreate(ctx, config, hostConfig, nil, nil, cloudflaredContainerName)
+	resp, err := m.createContainer(ctx, config, hostConfig, nil, cloudflaredContainerName)
 	if err != nil {
 		return fmt.Errorf("creating cloudflared container: %w", err)
 	}
 
-	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = m.cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+	if err := m.StartContainer(ctx, resp.ID); err != nil {
+		_ = m.forceRemoveContainer(ctx, resp.ID)
 		return fmt.Errorf("starting cloudflared container: %w", err)
 	}
 
@@ -159,7 +159,7 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 	}
 	sameToken, runningImage := false, ""
 	if id != "" {
-		inspect, err := m.cli.ContainerInspect(ctx, id)
+		inspect, err := m.inspectContainer(ctx, id)
 		if err != nil {
 			return fmt.Errorf("inspecting cloudflared %s: %w", name, err)
 		}
@@ -175,7 +175,7 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 		return fmt.Errorf("pulling cloudflared image: %w", err)
 	}
 	if sameToken {
-		latest, _, err := m.cli.ImageInspectWithRaw(ctx, cloudflaredImage)
+		latest, err := m.cli.ImageInspect(ctx, cloudflaredImage)
 		if err != nil || latest.ID == runningImage {
 			log.Printf("Cloudflared %s already running with the current token and image", name)
 			return nil
@@ -192,7 +192,7 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 		}
 	}
 	// Force-remove any orphan container with this name but without the label
-	_ = m.cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true})
+	_ = m.forceRemoveContainer(ctx, name)
 	time.Sleep(500 * time.Millisecond)
 
 	log.Printf("Starting cloudflared %s...", name)
@@ -215,13 +215,13 @@ func (m *Manager) EnsureCloudflaredNamed(ctx context.Context, name, tunnelToken 
 		LogConfig:     defaultLogConfig(),
 	}
 
-	resp, err := m.cli.ContainerCreate(ctx, config, hostConfig, nil, nil, name)
+	resp, err := m.createContainer(ctx, config, hostConfig, nil, name)
 	if err != nil {
 		return fmt.Errorf("creating cloudflared %s: %w", name, err)
 	}
 
-	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = m.cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+	if err := m.StartContainer(ctx, resp.ID); err != nil {
+		_ = m.forceRemoveContainer(ctx, resp.ID)
 		return fmt.Errorf("starting cloudflared %s: %w", name, err)
 	}
 

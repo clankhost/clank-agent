@@ -28,8 +28,8 @@ import (
 
 	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
 	"github.com/clankhost/clank-agent/internal/docker"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
 )
 
 const (

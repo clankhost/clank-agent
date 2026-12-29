@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
 )
 
 // maxFollowLine splits longer lines, so output without newlines stays bounded.
@@ -16,7 +16,7 @@ const maxFollowLine = 16 * 1024
 // FollowOutput calls onLine for every non-empty line the container has written
 // and will write, until it stops or ctx ends.
 func (m *Manager) FollowOutput(ctx context.Context, containerID string, onLine func(string)) error {
-	rc, err := m.cli.ContainerLogs(ctx, containerID, container.LogsOptions{
+	rc, err := m.cli.ContainerLogs(ctx, containerID, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     true,

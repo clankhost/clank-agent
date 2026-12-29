@@ -13,18 +13,17 @@ import (
 
 	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
 	"github.com/clankhost/clank-agent/internal/docker"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/clankhost/clank-agent/internal/dockertest"
+	"github.com/moby/moby/api/pkg/stdcopy"
 )
 
 func encodeDockerLogs(stdout, stderr string) []byte {
 	var buf bytes.Buffer
 	if stdout != "" {
-		w := stdcopy.NewStdWriter(&buf, stdcopy.Stdout)
-		_, _ = w.Write([]byte(stdout))
+		buf.Write(dockertest.Frame(stdcopy.Stdout, []byte(stdout)))
 	}
 	if stderr != "" {
-		w := stdcopy.NewStdWriter(&buf, stdcopy.Stderr)
-		_, _ = w.Write([]byte(stderr))
+		buf.Write(dockertest.Frame(stdcopy.Stderr, []byte(stderr)))
 	}
 	return buf.Bytes()
 }

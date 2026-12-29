@@ -4,11 +4,45 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 )
+
+// Docker 29 leaves the item lists out unless the client asks for them.
+func TestDiskUsageAsksNewDockerForItems(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("verbose") != "1" || len(r.URL.Query()["type"]) != 4 {
+			t.Errorf("query = %q, want every type with verbose", r.URL.RawQuery)
+		}
+		_, _ = w.Write([]byte(`{
+			"ImageUsage": {"TotalSize": 700, "Items": [{"Id": "sha256:a", "Size": 700}]},
+			"ContainerUsage": {"TotalSize": 5, "Items": [{"Id": "c1", "State": "exited", "SizeRw": 5}]},
+			"VolumeUsage": {"Items": [{"Name": "data", "UsageData": {"Size": 9, "RefCount": 1}}]},
+			"BuildCacheUsage": {"Items": [{"ID": "b1", "Size": 11}]}
+		}`))
+	}))
+	defer srv.Close()
+	cli, err := client.New(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithAPIVersion("1.52"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	got, err := NewManagerWithClient(cli).DiskUsage(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &DiskUsageResult{ImagesBytes: 700, ContainersBytes: 5, BuildCacheBytes: 11, Volumes: []VolumeUsage{{Name: "data", SizeBytes: 9}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("DiskUsage() = %+v, want %+v", got, want)
+	}
+}
 
 func TestApplyCleanupRemovesOnlyUnreferencedClankImagesAndBuildCache(t *testing.T) {
 	var removedImages []string

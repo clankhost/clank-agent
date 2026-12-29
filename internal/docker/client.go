@@ -20,19 +20,15 @@ import (
 	"sync"
 	"time"
 
-	dockertypes "github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/build"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/api/types/registry"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/errdefs"
-	"github.com/docker/docker/pkg/stdcopy"
-	"github.com/docker/go-connections/nat"
+	"github.com/containerd/errdefs"
 	goarchive "github.com/moby/go-archive"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/api/types/registry"
+	"github.com/moby/moby/client"
 	"github.com/shirou/gopsutil/v4/disk"
 )
 
@@ -49,15 +45,58 @@ type Manager struct {
 	// concurrent handlers cannot collide on the container name.
 	traefikMu     sync.Mutex
 	cloudflaredMu sync.Mutex
+	networkMu     sync.Mutex
 }
 
 // NewManager creates a Docker manager from the environment.
 func NewManager() (*Manager, error) {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
 	return &Manager{cli: cli}, nil
+}
+
+// inspectContainer returns the engine's description of a container.
+func (m *Manager) inspectContainer(ctx context.Context, containerID string) (container.InspectResponse, error) {
+	res, err := m.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+	return res.Container, err
+}
+
+func (m *Manager) listContainers(ctx context.Context, opts client.ContainerListOptions) ([]container.Summary, error) {
+	res, err := m.cli.ContainerList(ctx, opts)
+	return res.Items, err
+}
+
+func (m *Manager) listImages(ctx context.Context) ([]image.Summary, error) {
+	res, err := m.cli.ImageList(ctx, client.ImageListOptions{})
+	return res.Items, err
+}
+
+func (m *Manager) createContainer(ctx context.Context, config *container.Config, host *container.HostConfig, networking *network.NetworkingConfig, name string) (client.ContainerCreateResult, error) {
+	return m.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:           config,
+		HostConfig:       host,
+		NetworkingConfig: networking,
+		Name:             name,
+	})
+}
+
+func (m *Manager) forceRemoveContainer(ctx context.Context, containerID string) error {
+	_, err := m.cli.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{Force: true})
+	return err
+}
+
+// diskUsage lists every artifact with its size. Verbose is required: without it
+// Docker 29+ returns only totals, which would look like a server with nothing on it.
+func (m *Manager) diskUsage(ctx context.Context) (client.DiskUsageResult, error) {
+	return m.cli.DiskUsage(ctx, client.DiskUsageOptions{
+		Containers: true,
+		Images:     true,
+		BuildCache: true,
+		Volumes:    true,
+		Verbose:    true,
+	})
 }
 
 // NewManagerWithClient wraps an existing Docker Engine API client.
@@ -113,7 +152,7 @@ func encodeRegistryAuth(auth *RegistryAuth) string {
 func (m *Manager) PullImage(ctx context.Context, img string, auth *RegistryAuth, onLog func(string)) error {
 	onLog(fmt.Sprintf("Pulling image %s...", img))
 
-	opts := image.PullOptions{
+	opts := client.ImagePullOptions{
 		RegistryAuth: encodeRegistryAuth(auth),
 	}
 	reader, err := m.cli.ImagePull(ctx, img, opts)
@@ -171,7 +210,7 @@ func (m *Manager) pullOrUseLocal(ctx context.Context, img string) error {
 
 // ImageExists reports whether imageRef is available in the local Docker image store.
 func (m *Manager) ImageExists(ctx context.Context, imageRef string) (bool, error) {
-	_, _, err := m.cli.ImageInspectWithRaw(ctx, imageRef)
+	_, err := m.cli.ImageInspect(ctx, imageRef)
 	if err == nil {
 		return true, nil
 	}
@@ -183,7 +222,8 @@ func (m *Manager) ImageExists(ctx context.Context, imageRef string) (bool, error
 
 // TagImage creates a new tag for an existing image.
 func (m *Manager) TagImage(ctx context.Context, source, target string) error {
-	return m.cli.ImageTag(ctx, source, target)
+	_, err := m.cli.ImageTag(ctx, client.ImageTagOptions{Source: source, Target: target})
+	return err
 }
 
 // PushImage pushes an image to a registry, logging progress.
@@ -191,7 +231,7 @@ func (m *Manager) TagImage(ctx context.Context, source, target string) error {
 func (m *Manager) PushImage(ctx context.Context, img string, auth *RegistryAuth, onLog func(string)) error {
 	onLog(fmt.Sprintf("Pushing image %s...", img))
 
-	opts := image.PushOptions{
+	opts := client.ImagePushOptions{
 		RegistryAuth: encodeRegistryAuth(auth),
 	}
 	reader, err := m.cli.ImagePush(ctx, img, opts)
@@ -273,7 +313,7 @@ func (m *Manager) BuildImageWithOpts(ctx context.Context, opts ImageBuildOpts, o
 		cacheFrom = nil
 	}
 
-	resp, err := m.cli.ImageBuild(ctx, tar, build.ImageBuildOptions{
+	resp, err := m.cli.ImageBuild(ctx, tar, client.ImageBuildOptions{
 		Tags:       []string{opts.Tag},
 		Dockerfile: opts.Dockerfile,
 		Remove:     true,
@@ -341,7 +381,10 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 	}
 
 	// Port for exposed ports
-	exposedPort, _ := nat.NewPort("tcp", fmt.Sprintf("%d", opts.Port))
+	exposedPorts := network.PortSet{}
+	if port, err := network.ParsePort(fmt.Sprintf("%d/tcp", opts.Port)); err == nil {
+		exposedPorts[port] = struct{}{}
+	}
 
 	// Resource limits
 	var resources container.Resources
@@ -365,7 +408,7 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 		Image:        opts.Image,
 		Env:          env,
 		Labels:       labels,
-		ExposedPorts: nat.PortSet{exposedPort: struct{}{}},
+		ExposedPorts: exposedPorts,
 	}
 	if len(opts.Command) > 0 {
 		config.Cmd = opts.Command
@@ -433,16 +476,16 @@ func (m *Manager) RunContainer(ctx context.Context, opts RunOpts) (string, error
 		}
 	}
 
-	resp, err := m.cli.ContainerCreate(ctx, config, hostConfig, networkConfig, nil, opts.Name)
+	resp, err := m.createContainer(ctx, config, hostConfig, networkConfig, opts.Name)
 	if err != nil {
 		return "", fmt.Errorf("creating container %s: %w", opts.Name, err)
 	}
 
-	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if err := m.StartContainer(ctx, resp.ID); err != nil {
 		// Clean up the created container, even if ctx is what just expired
 		cleanupCtx, cancel := swapContext(ctx)
 		defer cancel()
-		_ = m.cli.ContainerRemove(cleanupCtx, resp.ID, container.RemoveOptions{Force: true})
+		_ = m.forceRemoveContainer(cleanupCtx, resp.ID)
 		return "", fmt.Errorf("starting container %s: %w", opts.Name, err)
 	}
 
@@ -466,7 +509,7 @@ func validateMountVolume(name string, allowReserved bool) error {
 // inherited traefik.* / clank.* image label overridden. It fails closed: an
 // image that cannot be inspected cannot be started either.
 func (m *Manager) neutralizedLabels(ctx context.Context, image string, containerLabels map[string]string) (map[string]string, error) {
-	inspect, _, err := m.cli.ImageInspectWithRaw(ctx, image)
+	inspect, err := m.cli.ImageInspect(ctx, image)
 	if err != nil {
 		return nil, fmt.Errorf("inspecting image %s labels: %w", image, err)
 	}
@@ -485,39 +528,46 @@ func (m *Manager) neutralizedLabels(ctx context.Context, image string, container
 // StopAndRemove stops and removes a container.
 func (m *Manager) StopAndRemove(ctx context.Context, containerID string) error {
 	timeout := 10
-	_ = m.cli.ContainerStop(ctx, containerID, container.StopOptions{Timeout: &timeout})
-	return m.cli.ContainerRemove(ctx, containerID, container.RemoveOptions{Force: true})
+	_, _ = m.cli.ContainerStop(ctx, containerID, client.ContainerStopOptions{Timeout: &timeout})
+	return m.forceRemoveContainer(ctx, containerID)
 }
 
 // StopContainer stops a container.
 func (m *Manager) StopContainer(ctx context.Context, containerID string) error {
 	timeout := 10
-	return m.cli.ContainerStop(ctx, containerID, container.StopOptions{Timeout: &timeout})
+	_, err := m.cli.ContainerStop(ctx, containerID, client.ContainerStopOptions{Timeout: &timeout})
+	return err
 }
 
 // StartContainer starts a stopped container.
 func (m *Manager) StartContainer(ctx context.Context, containerID string) error {
-	return m.cli.ContainerStart(ctx, containerID, container.StartOptions{})
+	_, err := m.cli.ContainerStart(ctx, containerID, client.ContainerStartOptions{})
+	return err
 }
 
 // RestartContainer restarts a container.
 func (m *Manager) RestartContainer(ctx context.Context, containerID string) error {
 	timeout := 10
-	return m.cli.ContainerRestart(ctx, containerID, container.StopOptions{Timeout: &timeout})
+	_, err := m.cli.ContainerRestart(ctx, containerID, client.ContainerRestartOptions{Timeout: &timeout})
+	return err
 }
 
-// EnsureNetwork creates a network if it doesn't exist.
-// Uses create-then-ignore-exists to avoid TOCTOU race when multiple
-// deploys for the same project run concurrently.
+// EnsureNetwork creates a network if it doesn't exist. Docker before v25 lets two
+// networks share a name, which breaks every later use of it, so concurrent
+// deploys for one project must not both get past the check.
 func (m *Manager) EnsureNetwork(ctx context.Context, name string) error {
-	_, err := m.cli.NetworkCreate(ctx, name, network.CreateOptions{
-		Driver: "bridge",
-	})
-	if err != nil {
-		// Another goroutine (concurrent deploy) may have created it first — that's fine.
-		if strings.Contains(err.Error(), "already exists") {
-			return nil
-		}
+	m.networkMu.Lock()
+	defer m.networkMu.Unlock()
+
+	_, err := m.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	if err == nil {
+		return nil
+	}
+	if !errdefs.IsNotFound(err) {
+		return fmt.Errorf("checking for network %s: %w", name, err)
+	}
+	_, err = m.cli.NetworkCreate(ctx, name, client.NetworkCreateOptions{Driver: "bridge"})
+	if err != nil && !strings.Contains(err.Error(), "already exists") {
 		return fmt.Errorf("creating network %s: %w", name, err)
 	}
 	return nil
@@ -525,16 +575,18 @@ func (m *Manager) EnsureNetwork(ctx context.Context, name string) error {
 
 // ConnectToNetwork connects a container to a network with optional aliases.
 func (m *Manager) ConnectToNetwork(ctx context.Context, containerID, networkName string, aliases []string) error {
-	return m.cli.NetworkConnect(ctx, networkName, containerID, &network.EndpointSettings{
-		Aliases: aliases,
+	_, err := m.cli.NetworkConnect(ctx, networkName, client.NetworkConnectOptions{
+		Container:      containerID,
+		EndpointConfig: &network.EndpointSettings{Aliases: aliases},
 	})
+	return err
 }
 
 // FindContainerByLabel finds the first running container with the given label key=value.
 // Returns the container ID and name, or empty strings if not found.
 func (m *Manager) FindContainerByLabel(ctx context.Context, key, value string) (string, string, error) {
-	containers, err := m.cli.ContainerList(ctx, container.ListOptions{
-		Filters: filters.NewArgs(filters.Arg("label", key+"="+value)),
+	containers, err := m.listContainers(ctx, client.ContainerListOptions{
+		Filters: make(client.Filters).Add("label", key+"="+value),
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("listing containers by label: %w", err)
@@ -552,9 +604,9 @@ func (m *Manager) FindContainerByLabel(ctx context.Context, key, value string) (
 
 // FindAllContainersByLabel returns all containers (running and stopped) with the given label key=value.
 func (m *Manager) FindAllContainersByLabel(ctx context.Context, key, value string) ([]ContainerRef, error) {
-	containers, err := m.cli.ContainerList(ctx, container.ListOptions{
+	containers, err := m.listContainers(ctx, client.ContainerListOptions{
 		All:     true,
-		Filters: filters.NewArgs(filters.Arg("label", key+"="+value)),
+		Filters: make(client.Filters).Add("label", key+"="+value),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("listing containers by label %s=%s: %w", key, value, err)
@@ -574,7 +626,7 @@ func (m *Manager) FindAllContainersByLabel(ctx context.Context, key, value strin
 		result = append(result, ContainerRef{
 			ID:      c.ID,
 			Name:    name,
-			State:   c.State,
+			State:   string(c.State),
 			Labels:  c.Labels,
 			Volumes: volumes,
 		})
@@ -585,8 +637,8 @@ func (m *Manager) FindAllContainersByLabel(ctx context.Context, key, value strin
 // RunningContainersUsingVolume returns the IDs of running containers that mount
 // the named volume.
 func (m *Manager) RunningContainersUsingVolume(ctx context.Context, name string) ([]string, error) {
-	containers, err := m.cli.ContainerList(ctx, container.ListOptions{
-		Filters: filters.NewArgs(filters.Arg("volume", name)),
+	containers, err := m.listContainers(ctx, client.ContainerListOptions{
+		Filters: make(client.Filters).Add("volume", name),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("listing containers using volume %s: %w", name, err)
@@ -600,7 +652,7 @@ func (m *Manager) RunningContainersUsingVolume(ctx context.Context, name string)
 
 // VolumeExists reports whether a named Docker volume exists.
 func (m *Manager) VolumeExists(ctx context.Context, name string) (bool, error) {
-	if _, err := m.cli.VolumeInspect(ctx, name); err != nil {
+	if _, err := m.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{}); err != nil {
 		if errdefs.IsNotFound(err) {
 			return false, nil
 		}
@@ -612,9 +664,9 @@ func (m *Manager) VolumeExists(ctx context.Context, name string) (bool, error) {
 // FindContainerByName finds a container by exact name (including stopped).
 // Returns the container ID and name, or empty strings if not found.
 func (m *Manager) FindContainerByName(ctx context.Context, name string) (string, string, error) {
-	containers, err := m.cli.ContainerList(ctx, container.ListOptions{
+	containers, err := m.listContainers(ctx, client.ContainerListOptions{
 		All:     true,
-		Filters: filters.NewArgs(filters.Arg("name", "^/"+name+"$")),
+		Filters: make(client.Filters).Add("name", "^/"+name+"$"),
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("listing containers by name: %w", err)
@@ -632,9 +684,9 @@ func (m *Manager) FindContainerByName(ctx context.Context, name string) (string,
 
 // ListManagedContainers lists all containers with the clank.managed=true label.
 func (m *Manager) ListManagedContainers(ctx context.Context) ([]ContainerInfo, error) {
-	containers, err := m.cli.ContainerList(ctx, container.ListOptions{
+	containers, err := m.listContainers(ctx, client.ContainerListOptions{
 		All:     true,
-		Filters: filters.NewArgs(filters.Arg("label", "clank.managed=true")),
+		Filters: make(client.Filters).Add("label", "clank.managed=true"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("listing managed containers: %w", err)
@@ -649,7 +701,7 @@ func (m *Manager) ListManagedContainers(ctx context.Context) ([]ContainerInfo, e
 		result = append(result, ContainerInfo{
 			ContainerID: c.ID[:12],
 			Name:        name,
-			State:       c.State,
+			State:       string(c.State),
 			Image:       c.Image,
 			Labels:      c.Labels,
 		})
@@ -659,9 +711,9 @@ func (m *Manager) ListManagedContainers(ctx context.Context) ([]ContainerInfo, e
 
 // ListContainersByLabel returns all containers (including stopped) with the given label key=value.
 func (m *Manager) ListContainersByLabel(ctx context.Context, key, value string) ([]ContainerInfo, error) {
-	containers, err := m.cli.ContainerList(ctx, container.ListOptions{
+	containers, err := m.listContainers(ctx, client.ContainerListOptions{
 		All:     true,
-		Filters: filters.NewArgs(filters.Arg("label", key+"="+value)),
+		Filters: make(client.Filters).Add("label", key+"="+value),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("listing containers by label %s=%s: %w", key, value, err)
@@ -676,7 +728,7 @@ func (m *Manager) ListContainersByLabel(ctx context.Context, key, value string) 
 		result = append(result, ContainerInfo{
 			ContainerID: c.ID,
 			Name:        name,
-			State:       c.State,
+			State:       string(c.State),
 			Image:       c.Image,
 			Labels:      c.Labels,
 		})
@@ -686,7 +738,7 @@ func (m *Manager) ListContainersByLabel(ctx context.Context, key, value string) 
 
 // GetImageDigest returns the sha256 digest of a local image.
 func (m *Manager) GetImageDigest(ctx context.Context, imageRef string) (string, error) {
-	inspect, _, err := m.cli.ImageInspectWithRaw(ctx, imageRef)
+	inspect, err := m.cli.ImageInspect(ctx, imageRef)
 	if err != nil {
 		return "", fmt.Errorf("inspecting image %s: %w", imageRef, err)
 	}
@@ -698,7 +750,7 @@ func (m *Manager) GetImageDigest(ctx context.Context, imageRef string) (string, 
 // or empty string if none found. Used as a cache source for builds.
 func (m *Manager) LatestImageForSlug(ctx context.Context, slug string) string {
 	tagPrefix := fmt.Sprintf("clank-%s:", slug)
-	images, err := m.cli.ImageList(ctx, image.ListOptions{All: false})
+	images, err := m.listImages(ctx)
 	if err != nil {
 		return ""
 	}
@@ -720,7 +772,7 @@ func (m *Manager) LatestImageForSlug(ctx context.Context, slug string) string {
 // Returns the number of images pruned.
 func (m *Manager) PruneServiceImages(ctx context.Context, slug string, keep int) (int, error) {
 	tagPrefix := fmt.Sprintf("clank-%s:", slug)
-	images, err := m.cli.ImageList(ctx, image.ListOptions{All: false})
+	images, err := m.listImages(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("listing images: %w", err)
 	}
@@ -750,7 +802,7 @@ func (m *Manager) PruneServiceImages(ctx context.Context, slug string, keep int)
 
 	pruned := 0
 	for _, img := range matched[keep:] {
-		_, err := m.cli.ImageRemove(ctx, img.tag, image.RemoveOptions{Force: false})
+		_, err := m.cli.ImageRemove(ctx, img.tag, client.ImageRemoveOptions{})
 		if err != nil {
 			fmt.Printf("Warning: failed to prune image %s: %v\n", img.tag, err)
 			continue
@@ -764,7 +816,7 @@ func (m *Manager) PruneServiceImages(ctx context.Context, slug string, keep int)
 // RemoveImages removes all images matching a tag prefix (e.g. "clank-myapp:").
 // Best-effort: errors are logged but not returned.
 func (m *Manager) RemoveImages(ctx context.Context, tagPrefix string) {
-	images, err := m.cli.ImageList(ctx, image.ListOptions{All: false})
+	images, err := m.listImages(ctx)
 	if err != nil {
 		fmt.Printf("Warning: failed to list images for cleanup: %v\n", err)
 		return
@@ -772,7 +824,7 @@ func (m *Manager) RemoveImages(ctx context.Context, tagPrefix string) {
 	for _, img := range images {
 		for _, tag := range img.RepoTags {
 			if strings.HasPrefix(tag, tagPrefix) {
-				_, err := m.cli.ImageRemove(ctx, tag, image.RemoveOptions{Force: false})
+				_, err := m.cli.ImageRemove(ctx, tag, client.ImageRemoveOptions{})
 				if err != nil {
 					fmt.Printf("Warning: failed to remove image %s: %v\n", tag, err)
 				} else {
@@ -785,26 +837,26 @@ func (m *Manager) RemoveImages(ctx context.Context, tagPrefix string) {
 
 // GetContainerIP returns the IP address of a container on a specific network.
 func (m *Manager) GetContainerIP(ctx context.Context, containerID, networkName string) (string, error) {
-	inspect, err := m.cli.ContainerInspect(ctx, containerID)
+	inspect, err := m.inspectContainer(ctx, containerID)
 	if err != nil {
 		return "", fmt.Errorf("inspecting container: %w", err)
 	}
 
 	if networkName != "" {
-		if ep, ok := inspect.NetworkSettings.Networks[networkName]; ok && ep.IPAddress != "" {
-			return ep.IPAddress, nil
+		if ep, ok := inspect.NetworkSettings.Networks[networkName]; ok && ep.IPAddress.IsValid() {
+			return ep.IPAddress.String(), nil
 		}
 	}
 
 	// Fallback: use the default bridge IP
-	if inspect.NetworkSettings.IPAddress != "" {
-		return inspect.NetworkSettings.IPAddress, nil
+	if ep, ok := inspect.NetworkSettings.Networks[network.NetworkBridge]; ok && ep.IPAddress.IsValid() {
+		return ep.IPAddress.String(), nil
 	}
 
 	// Try any network
 	for _, ep := range inspect.NetworkSettings.Networks {
-		if ep.IPAddress != "" {
-			return ep.IPAddress, nil
+		if ep.IPAddress.IsValid() {
+			return ep.IPAddress.String(), nil
 		}
 	}
 
@@ -816,7 +868,7 @@ func (m *Manager) GetContainerIP(ctx context.Context, containerID, networkName s
 // controls how many existing lines to return ("0" for none, "all" for all).
 // Lines written before since are skipped unless it is zero.
 func (m *Manager) ContainerLogs(ctx context.Context, containerID string, follow bool, tail string, since time.Time) (io.ReadCloser, error) {
-	opts := container.LogsOptions{
+	opts := client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     follow,
@@ -833,7 +885,7 @@ func (m *Manager) ContainerLogs(ctx context.Context, containerID string, follow 
 // multiplexed ReadCloser. Unlike ContainerLogs, lines carry no Docker timestamp
 // prefix, so the output is safe to parse.
 func (m *Manager) ContainerOutput(ctx context.Context, containerID string) (io.ReadCloser, error) {
-	return m.cli.ContainerLogs(ctx, containerID, container.LogsOptions{
+	return m.cli.ContainerLogs(ctx, containerID, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Tail:       "all",
@@ -842,24 +894,24 @@ func (m *Manager) ContainerOutput(ctx context.Context, containerID string) (io.R
 
 // ContainerStatsOneShot returns a single stats snapshot for a container.
 // The caller must close the Body on the returned StatsResponseReader.
-func (m *Manager) ContainerStatsOneShot(ctx context.Context, containerID string) (container.StatsResponseReader, error) {
-	return m.cli.ContainerStatsOneShot(ctx, containerID)
+func (m *Manager) ContainerStatsOneShot(ctx context.Context, containerID string) (client.ContainerStatsResult, error) {
+	return m.cli.ContainerStats(ctx, containerID, client.ContainerStatsOptions{})
 }
 
 // ContainerExec runs a command inside a running container and returns the
 // exit code and combined stdout/stderr output.
 func (m *Manager) ContainerExec(ctx context.Context, containerID string, cmd []string) (int, string, error) {
-	execConfig := container.ExecOptions{
+	execConfig := client.ExecCreateOptions{
 		Cmd:          cmd,
 		AttachStdout: true,
 		AttachStderr: true,
 	}
-	execResp, err := m.cli.ContainerExecCreate(ctx, containerID, execConfig)
+	execResp, err := m.cli.ExecCreate(ctx, containerID, execConfig)
 	if err != nil {
 		return -1, "", fmt.Errorf("creating exec: %w", err)
 	}
 
-	hijack, err := m.cli.ContainerExecAttach(ctx, execResp.ID, container.ExecAttachOptions{})
+	hijack, err := m.cli.ExecAttach(ctx, execResp.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return -1, "", fmt.Errorf("attaching exec: %w", err)
 	}
@@ -869,7 +921,7 @@ func (m *Manager) ContainerExec(ctx context.Context, containerID string, cmd []s
 	_, _ = io.Copy(outBuf, hijack.Reader)
 	output := outBuf.buf.String()
 
-	inspect, err := m.cli.ContainerExecInspect(ctx, execResp.ID)
+	inspect, err := m.cli.ExecInspect(ctx, execResp.ID, client.ExecInspectOptions{})
 	if err != nil {
 		return -1, output, fmt.Errorf("inspecting exec: %w", err)
 	}
@@ -916,7 +968,7 @@ func (m *Manager) ExecInContainer(ctx context.Context, containerNameOrID string,
 		maxOutputBytes = defaultExecMaxOutputBytes
 	}
 
-	inspect, err := m.cli.ContainerInspect(ctx, containerNameOrID)
+	inspect, err := m.inspectContainer(ctx, containerNameOrID)
 	if err != nil {
 		return nil, fmt.Errorf("inspecting container %s: %w", containerNameOrID, err)
 	}
@@ -924,7 +976,7 @@ func (m *Manager) ExecInContainer(ctx context.Context, containerNameOrID string,
 		return nil, fmt.Errorf("refusing to exec in unmanaged container %s: missing clank.managed=true label", containerNameOrID)
 	}
 
-	execResp, err := m.cli.ContainerExecCreate(ctx, inspect.ID, container.ExecOptions{
+	execResp, err := m.cli.ExecCreate(ctx, inspect.ID, client.ExecCreateOptions{
 		Cmd:          cmd,
 		AttachStdout: true,
 		AttachStderr: true,
@@ -933,7 +985,7 @@ func (m *Manager) ExecInContainer(ctx context.Context, containerNameOrID string,
 		return nil, fmt.Errorf("creating exec: %w", err)
 	}
 
-	hijack, err := m.cli.ContainerExecAttach(ctx, execResp.ID, container.ExecAttachOptions{})
+	hijack, err := m.cli.ExecAttach(ctx, execResp.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("attaching exec: %w", err)
 	}
@@ -962,7 +1014,7 @@ func (m *Manager) ExecInContainer(ctx context.Context, containerNameOrID string,
 		}
 	}
 
-	execInspect, err := m.cli.ContainerExecInspect(ctx, execResp.ID)
+	execInspect, err := m.cli.ExecInspect(ctx, execResp.ID, client.ExecInspectOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("inspecting exec: %w", err)
 	}
@@ -982,20 +1034,20 @@ func (m *Manager) cleanupCancelledExec(ctx context.Context, execID string) bool 
 	inspectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 
-	info, err := m.cli.ContainerExecInspect(inspectCtx, execID)
+	info, err := m.cli.ExecInspect(inspectCtx, execID, client.ExecInspectOptions{})
 	if err != nil {
 		return true
 	}
 	if !info.Running {
 		return false
 	}
-	if info.Pid > 0 && signalExecProcess(info.Pid) {
+	if info.PID > 0 && signalExecProcess(info.PID) {
 		time.Sleep(200 * time.Millisecond)
-		if recheck, recheckErr := m.cli.ContainerExecInspect(inspectCtx, execID); recheckErr == nil && !recheck.Running {
+		if recheck, recheckErr := m.cli.ExecInspect(inspectCtx, execID, client.ExecInspectOptions{}); recheckErr == nil && !recheck.Running {
 			return false
 		}
 	}
-	fmt.Printf("Warning: cancelled exec %s (pid %d) may still be running inside container\n", execID, info.Pid)
+	fmt.Printf("Warning: cancelled exec %s (pid %d) may still be running inside container\n", execID, info.PID)
 	return true
 }
 
@@ -1006,7 +1058,7 @@ func (m *Manager) ExecAttachPTY(ctx context.Context, containerName string, comma
 		return nil, fmt.Errorf("container name is required")
 	}
 
-	inspect, err := m.cli.ContainerInspect(ctx, containerName)
+	inspect, err := m.inspectContainer(ctx, containerName)
 	if err != nil {
 		return nil, fmt.Errorf("inspecting container %s: %w", containerName, err)
 	}
@@ -1021,8 +1073,8 @@ func (m *Manager) ExecAttachPTY(ctx context.Context, containerName string, comma
 		command = []string{"/bin/sh"}
 	}
 
-	execResp, err := m.cli.ContainerExecCreate(ctx, inspect.ID, container.ExecOptions{
-		Tty:          true,
+	execResp, err := m.cli.ExecCreate(ctx, inspect.ID, client.ExecCreateOptions{
+		TTY:          true,
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
@@ -1033,8 +1085,8 @@ func (m *Manager) ExecAttachPTY(ctx context.Context, containerName string, comma
 		return nil, fmt.Errorf("creating PTY exec: %w", err)
 	}
 
-	hijack, err := m.cli.ContainerExecAttach(ctx, execResp.ID, container.ExecAttachOptions{
-		Tty: true,
+	hijack, err := m.cli.ExecAttach(ctx, execResp.ID, client.ExecAttachOptions{
+		TTY: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("attaching PTY exec: %w", err)
@@ -1042,7 +1094,7 @@ func (m *Manager) ExecAttachPTY(ctx context.Context, containerName string, comma
 
 	if cols > 0 && rows > 0 {
 		// Non-fatal if initial resize fails (e.g. process already exited).
-		_ = m.cli.ContainerExecResize(ctx, execResp.ID, container.ResizeOptions{
+		_, _ = m.cli.ExecResize(ctx, execResp.ID, client.ExecResizeOptions{
 			Height: uint(rows),
 			Width:  uint(cols),
 		})
@@ -1060,10 +1112,11 @@ func (m *Manager) ExecResizePTY(ctx context.Context, execID string, cols, rows i
 	if execID == "" {
 		return fmt.Errorf("exec ID is required")
 	}
-	return m.cli.ContainerExecResize(ctx, execID, container.ResizeOptions{
+	_, err := m.cli.ExecResize(ctx, execID, client.ExecResizeOptions{
 		Height: uint(rows),
 		Width:  uint(cols),
 	})
+	return err
 }
 
 // ExecInspectExitCode returns the exit code of a container exec instance.
@@ -1071,7 +1124,7 @@ func (m *Manager) ExecInspectExitCode(ctx context.Context, execID string) (int, 
 	if execID == "" {
 		return -1, fmt.Errorf("exec ID is required")
 	}
-	inspect, err := m.cli.ContainerExecInspect(ctx, execID)
+	inspect, err := m.cli.ExecInspect(ctx, execID, client.ExecInspectOptions{})
 	if err != nil {
 		return -1, fmt.Errorf("inspecting exec %s: %w", execID, err)
 	}
@@ -1080,24 +1133,25 @@ func (m *Manager) ExecInspectExitCode(ctx context.Context, execID string) (int, 
 
 // WaitContainer blocks until a container stops and returns its exit code.
 func (m *Manager) WaitContainer(ctx context.Context, containerID string) (int64, error) {
-	statusCh, errCh := m.cli.ContainerWait(ctx, containerID, container.WaitConditionNotRunning)
-	return waitContainerChannels(ctx, statusCh, errCh)
+	wait := m.cli.ContainerWait(ctx, containerID, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	return waitContainerChannels(ctx, wait.Result, wait.Error)
 }
 
 // CopyFromContainer streams a tar archive of srcPath from the given container.
 // The caller is responsible for closing the returned ReadCloser.
 func (m *Manager) CopyFromContainer(ctx context.Context, containerID, srcPath string) (io.ReadCloser, error) {
-	reader, _, err := m.cli.CopyFromContainer(ctx, containerID, srcPath)
+	copied, err := m.cli.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: srcPath})
 	if err != nil {
 		return nil, fmt.Errorf("copying %s from container %s: %w", srcPath, containerID, err)
 	}
-	return reader, nil
+	return copied.Content, nil
 }
 
 // CopyToContainer extracts a tar archive stream into dstPath inside the given container.
 func (m *Manager) CopyToContainer(ctx context.Context, containerID, dstPath string, content io.Reader) error {
-	err := m.cli.CopyToContainer(ctx, containerID, dstPath, content, container.CopyToContainerOptions{
-		AllowOverwriteDirWithFile: false,
+	_, err := m.cli.CopyToContainer(ctx, containerID, client.CopyToContainerOptions{
+		DestinationPath: dstPath,
+		Content:         content,
 	})
 	if err != nil {
 		return fmt.Errorf("copying archive to %s in container %s: %w", dstPath, containerID, err)
@@ -1175,21 +1229,15 @@ func IsDockerAvailable() (bool, string) {
 // looking up clank-traefik by exact container name first and falling back to
 // the clank.traefik=true label. Never caches container IDs.
 func (m *Manager) FindTraefikContainer(ctx context.Context) string {
-	byName, err := m.cli.ContainerList(ctx, container.ListOptions{
-		Filters: filters.NewArgs(
-			filters.Arg("name", "^/"+traefikContainerName+"$"),
-			filters.Arg("status", "running"),
-		),
+	byName, err := m.listContainers(ctx, client.ContainerListOptions{
+		Filters: make(client.Filters).Add("name", "^/"+traefikContainerName+"$").Add("status", "running"),
 	})
 	if err == nil && len(byName) > 0 {
 		return byName[0].ID
 	}
 
-	byLabel, err := m.cli.ContainerList(ctx, container.ListOptions{
-		Filters: filters.NewArgs(
-			filters.Arg("label", "clank.traefik=true"),
-			filters.Arg("status", "running"),
-		),
+	byLabel, err := m.listContainers(ctx, client.ContainerListOptions{
+		Filters: make(client.Filters).Add("label", "clank.traefik=true").Add("status", "running"),
 	})
 	if err != nil || len(byLabel) == 0 {
 		return ""
@@ -1200,14 +1248,14 @@ func (m *Manager) FindTraefikContainer(ctx context.Context) string {
 // NetworkHasOtherContainers reports whether a Docker network currently has any
 // running container attached other than excludeContainerID.
 func (m *Manager) NetworkHasOtherContainers(ctx context.Context, networkID, excludeContainerID string) (bool, error) {
-	inspect, err := m.cli.NetworkInspect(ctx, networkID, network.InspectOptions{})
+	inspected, err := m.cli.NetworkInspect(ctx, networkID, client.NetworkInspectOptions{})
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			return false, nil
 		}
 		return false, fmt.Errorf("inspecting network: %w", err)
 	}
-	for cid := range inspect.Containers {
+	for cid := range inspected.Network.Containers {
 		if excludeContainerID != "" && cid == excludeContainerID {
 			continue
 		}
@@ -1218,12 +1266,12 @@ func (m *Manager) NetworkHasOtherContainers(ctx context.Context, networkID, excl
 
 // ListClankProjectNetworks returns all Docker networks whose name starts with "clank-project-".
 func (m *Manager) ListClankProjectNetworks(ctx context.Context) ([]NetworkInfo, error) {
-	networks, err := m.cli.NetworkList(ctx, network.ListOptions{})
+	networks, err := m.cli.NetworkList(ctx, client.NetworkListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing networks: %w", err)
 	}
 	var result []NetworkInfo
-	for _, n := range networks {
+	for _, n := range networks.Items {
 		if strings.HasPrefix(n.Name, "clank-project-") {
 			result = append(result, NetworkInfo{ID: n.ID, Name: n.Name})
 		}
@@ -1234,21 +1282,21 @@ func (m *Manager) ListClankProjectNetworks(ctx context.Context) ([]NetworkInfo, 
 // RemoveNetworkIfEmpty inspects a network and removes it only if it has
 // zero connected containers. Returns true if the network was removed.
 func (m *Manager) RemoveNetworkIfEmpty(ctx context.Context, networkID string) (bool, error) {
-	inspect, err := m.cli.NetworkInspect(ctx, networkID, network.InspectOptions{})
+	inspected, err := m.cli.NetworkInspect(ctx, networkID, client.NetworkInspectOptions{})
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			return false, nil
 		}
 		return false, fmt.Errorf("inspecting network: %w", err)
 	}
-	if len(inspect.Containers) > 0 {
+	if len(inspected.Network.Containers) > 0 {
 		return false, nil
 	}
-	if err := m.cli.NetworkRemove(ctx, networkID); err != nil {
+	if _, err := m.cli.NetworkRemove(ctx, networkID, client.NetworkRemoveOptions{}); err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			return false, nil
 		}
-		return false, fmt.Errorf("removing network %s: %w", inspect.Name, err)
+		return false, fmt.Errorf("removing network %s: %w", inspected.Network.Name, err)
 	}
 	return true, nil
 }
@@ -1256,14 +1304,14 @@ func (m *Manager) RemoveNetworkIfEmpty(ctx context.Context, networkID string) (b
 // ConnectToNetworkIfNeeded connects a container to a network, skipping
 // if already connected.
 func (m *Manager) ConnectToNetworkIfNeeded(ctx context.Context, containerID, networkName string) error {
-	inspect, err := m.cli.ContainerInspect(ctx, containerID)
+	inspect, err := m.inspectContainer(ctx, containerID)
 	if err != nil {
 		return fmt.Errorf("inspecting container: %w", err)
 	}
 	if _, ok := inspect.NetworkSettings.Networks[networkName]; ok {
 		return nil // already connected
 	}
-	return m.cli.NetworkConnect(ctx, networkName, containerID, &network.EndpointSettings{})
+	return m.ConnectToNetwork(ctx, containerID, networkName, nil)
 }
 
 func int64Ptr(v int64) *int64 {
@@ -1337,7 +1385,7 @@ func (m *Manager) EnsureVolumeOwnership(ctx context.Context, imageName string, v
 	}
 
 	// Inspect image to find its default user
-	inspect, _, err := m.cli.ImageInspectWithRaw(ctx, imageName)
+	inspect, err := m.cli.ImageInspect(ctx, imageName)
 	if err != nil {
 		fmt.Printf("Warning: could not inspect image %s for volume ownership: %v\n", imageName, err)
 		return nil // best-effort — don't block deploy
@@ -1381,13 +1429,13 @@ func (m *Manager) EnsureVolumeOwnership(ctx context.Context, imageName string, v
 	ctx, cancel := context.WithTimeout(ctx, volumeInitTimeout)
 	defer cancel()
 
-	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
+	resp, err := m.createContainer(ctx, &container.Config{
 		Image:           imageName,
 		Entrypoint:      []string{"/bin/sh", "-c"},
 		Cmd:             cmd,
 		User:            "root",
 		NetworkDisabled: true,
-	}, volumeInitHostConfig(initMounts), nil, nil, initName)
+	}, volumeInitHostConfig(initMounts), nil, initName)
 	if err != nil {
 		fmt.Printf("Warning: failed to create volume init container: %v\n", err)
 		return nil
@@ -1395,17 +1443,17 @@ func (m *Manager) EnsureVolumeOwnership(ctx context.Context, imageName string, v
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cleanupCancel()
-		_ = m.cli.ContainerRemove(cleanupCtx, resp.ID, container.RemoveOptions{Force: true})
+		_ = m.forceRemoveContainer(cleanupCtx, resp.ID)
 	}()
 
-	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if err := m.StartContainer(ctx, resp.ID); err != nil {
 		fmt.Printf("Warning: failed to start volume init container: %v\n", err)
 		return nil
 	}
 
 	// Wait for the init container to finish, honoring ctx cancellation
-	statusCh, errCh := m.cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
-	exitCode, waitErr := waitContainerChannels(ctx, statusCh, errCh)
+	wait := m.cli.ContainerWait(ctx, resp.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	exitCode, waitErr := waitContainerChannels(ctx, wait.Result, wait.Error)
 	if waitErr != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1422,7 +1470,7 @@ func (m *Manager) EnsureVolumeOwnership(ctx context.Context, imageName string, v
 // RemoveVolume removes a named Docker volume by name. A volume that does not
 // exist counts as removed.
 func (m *Manager) RemoveVolume(ctx context.Context, name string) error {
-	if err := m.cli.VolumeRemove(ctx, name, false); err != nil && !errdefs.IsNotFound(err) {
+	if _, err := m.cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{}); err != nil && !errdefs.IsNotFound(err) {
 		return err
 	}
 	return nil
@@ -1457,34 +1505,27 @@ type cleanupPlan struct {
 // breakdown of disk consumed by images, build cache, container writable layers,
 // and per-volume sizes.
 func (m *Manager) DiskUsage(ctx context.Context) (*DiskUsageResult, error) {
-	du, err := m.cli.DiskUsage(ctx, dockertypes.DiskUsageOptions{})
+	du, err := m.diskUsage(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("docker disk usage: %w", err)
 	}
 
 	// Use LayersSize for deduplicated total — summing individual image sizes
 	// double-counts shared layers and can exceed actual disk usage.
-	imagesBytes := du.LayersSize
+	imagesBytes := du.Images.TotalSize
 
 	var containersBytes int64
-	for _, c := range du.Containers {
-		if c != nil {
-			containersBytes += c.SizeRw
-		}
+	for _, c := range du.Containers.Items {
+		containersBytes += c.SizeRw
 	}
 
 	var buildCacheBytes int64
-	for _, bc := range du.BuildCache {
-		if bc != nil {
-			buildCacheBytes += bc.Size
-		}
+	for _, bc := range du.BuildCache.Items {
+		buildCacheBytes += bc.Size
 	}
 
 	var volumes []VolumeUsage
-	for _, v := range du.Volumes {
-		if v == nil {
-			continue
-		}
+	for _, v := range du.Volumes.Items {
 		size := int64(0)
 		if v.UsageData != nil && v.UsageData.Size >= 0 {
 			size = v.UsageData.Size
@@ -1503,11 +1544,11 @@ func (m *Manager) DiskUsage(ctx context.Context) (*DiskUsageResult, error) {
 // GetDockerRootUsage returns free/used bytes for the filesystem backing
 // Docker's storage root (e.g. /var/lib/docker).
 func (m *Manager) GetDockerRootUsage(ctx context.Context) (*DockerRootUsage, error) {
-	info, err := m.cli.Info(ctx)
+	info, err := m.cli.Info(ctx, client.InfoOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("docker info: %w", err)
 	}
-	dockerRoot := info.DockerRootDir
+	dockerRoot := info.Info.DockerRootDir
 	if dockerRoot == "" {
 		dockerRoot = "/var/lib/docker"
 	}
@@ -1531,7 +1572,7 @@ func (m *Manager) EstimateImageSize(ctx context.Context, imageRef, serviceSlug s
 	best := int64(0)
 
 	if imageRef != "" {
-		inspect, _, err := m.cli.ImageInspectWithRaw(ctx, imageRef)
+		inspect, err := m.cli.ImageInspect(ctx, imageRef)
 		if err == nil && inspect.Size > best {
 			best = inspect.Size
 		}
@@ -1541,7 +1582,7 @@ func (m *Manager) EstimateImageSize(ctx context.Context, imageRef, serviceSlug s
 		return best, nil
 	}
 
-	images, err := m.cli.ImageList(ctx, image.ListOptions{All: false})
+	images, err := m.listImages(ctx)
 	if err != nil {
 		return best, fmt.Errorf("listing images: %w", err)
 	}
@@ -1582,15 +1623,15 @@ func ownershipFromLabels(labels map[string]string, imageArtifact bool) ArtifactO
 	return ownership
 }
 
-func buildDockerArtifactInventory(du dockertypes.DiskUsage, maxItems int) *DockerArtifactInventory {
+func buildDockerArtifactInventory(du client.DiskUsageResult, maxItems int) *DockerArtifactInventory {
 	if maxItems < 0 {
 		maxItems = 0
 	}
 	containersByImage := make(map[string][]string)
 	runningImageIDs := make(map[string]struct{})
-	containers := make([]ContainerInventoryItem, 0, len(du.Containers))
-	for _, item := range du.Containers {
-		if item == nil || item.ID == "" {
+	containers := make([]ContainerInventoryItem, 0, len(du.Containers.Items))
+	for _, item := range du.Containers.Items {
+		if item.ID == "" {
 			continue
 		}
 		if item.ImageID != "" {
@@ -1608,7 +1649,7 @@ func buildDockerArtifactInventory(du dockertypes.DiskUsage, maxItems int) *Docke
 		containers = append(containers, ContainerInventoryItem{
 			ID:          item.ID,
 			Names:       names,
-			State:       item.State,
+			State:       string(item.State),
 			ImageID:     item.ImageID,
 			ImageRef:    item.Image,
 			SizeRWBytes: size,
@@ -1616,9 +1657,9 @@ func buildDockerArtifactInventory(du dockertypes.DiskUsage, maxItems int) *Docke
 		})
 	}
 
-	images := make([]ImageInventoryItem, 0, len(du.Images))
-	for _, item := range du.Images {
-		if item == nil || item.ID == "" {
+	images := make([]ImageInventoryItem, 0, len(du.Images.Items))
+	for _, item := range du.Images.Items {
+		if item.ID == "" {
 			continue
 		}
 		size := item.Size
@@ -1675,7 +1716,7 @@ func (m *Manager) computeCleanupPlan(ctx context.Context, protectedImageRefs []s
 		}
 	}
 
-	du, err := m.cli.DiskUsage(ctx, dockertypes.DiskUsageOptions{})
+	du, err := m.diskUsage(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("docker disk usage: %w", err)
 	}
@@ -1683,10 +1724,7 @@ func (m *Manager) computeCleanupPlan(ctx context.Context, protectedImageRefs []s
 	runningImageIDs := make(map[string]struct{})
 	stoppedContainers := make([]cleanupArtifact, 0)
 	stoppedBytes := int64(0)
-	for _, c := range du.Containers {
-		if c == nil {
-			continue
-		}
+	for _, c := range du.Containers.Items {
 		if c.State == "running" {
 			if c.ImageID != "" {
 				runningImageIDs[c.ImageID] = struct{}{}
@@ -1708,10 +1746,7 @@ func (m *Manager) computeCleanupPlan(ctx context.Context, protectedImageRefs []s
 	unusedBytes := int64(0)
 	danglingCount := 0
 	danglingBytes := int64(0)
-	for _, img := range du.Images {
-		if img == nil {
-			continue
-		}
+	for _, img := range du.Images.Items {
 		if _, inUse := runningImageIDs[img.ID]; inUse {
 			continue
 		}
@@ -1759,8 +1794,8 @@ func (m *Manager) computeCleanupPlan(ctx context.Context, protectedImageRefs []s
 
 	buildCacheCount := 0
 	buildCacheBytes := int64(0)
-	for _, entry := range du.BuildCache {
-		if entry == nil || entry.InUse {
+	for _, entry := range du.BuildCache.Items {
+		if entry.InUse {
 			continue
 		}
 		buildCacheCount++
@@ -1808,13 +1843,13 @@ func (m *Manager) PruneBuildCache(ctx context.Context, keepStorageBytes int64) (
 	if m.cli == nil {
 		return 0, fmt.Errorf("docker client not initialized")
 	}
-	report, err := m.cli.BuildCachePrune(ctx, build.CachePruneOptions{
-		KeepStorage: keepStorageBytes,
+	pruned, err := m.cli.BuildCachePrune(ctx, client.BuildCachePruneOptions{
+		ReservedSpace: keepStorageBytes,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("pruning build cache: %w", err)
 	}
-	return int64(report.SpaceReclaimed), nil
+	return int64(pruned.Report.SpaceReclaimed), nil
 }
 
 // ApplyCleanup performs safe, ownership-aware Docker cleanup: it removes only
@@ -1837,7 +1872,7 @@ func (m *Manager) ApplyCleanup(ctx context.Context, protectedImageRefs []string)
 		if !strings.HasPrefix(img.ID, "clank-") {
 			continue
 		}
-		if _, rmErr := m.cli.ImageRemove(ctx, img.ID, image.RemoveOptions{Force: false}); rmErr != nil {
+		if _, rmErr := m.cli.ImageRemove(ctx, img.ID, client.ImageRemoveOptions{}); rmErr != nil {
 			log.Printf("[cleanup] Skipping image %s: %v", img.ID, rmErr)
 			continue
 		}

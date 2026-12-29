@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
 
 	"github.com/clankhost/clank-agent/internal/docker"
 )
@@ -121,7 +121,7 @@ func TestPreDeployCommand(t *testing.T) {
 			var logs []string
 			_, err := d.Deploy(ctx, DeployOpts{
 				DeploymentID: "dep12345", ServiceSlug: "api", ImageTag: "clank-api:new", Port: port, Env: env,
-				HealthConfig:     HealthConfig{Path: "/health", Retries: 1, TimeoutSeconds: 2},
+				HealthConfig:   HealthConfig{Path: "/health", Retries: 1, TimeoutSeconds: 2},
 				ProjectNetwork: "clank-project-alpha", Volumes: volumes, CPULimit: 0.5, MemoryLimitMB: 256,
 				PreDeployCommand: "migrate up", PreDeployTimeout: 50 * time.Millisecond,
 				OnLog: func(line string) { logs = append(logs, line) },

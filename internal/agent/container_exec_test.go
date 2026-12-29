@@ -12,8 +12,9 @@ import (
 
 	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
 	"github.com/clankhost/clank-agent/internal/docker"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/clankhost/clank-agent/internal/dockertest"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
 )
 
 func writeMockExecStream(w http.ResponseWriter, r *http.Request, stdout, stderr []byte) {
@@ -26,12 +27,10 @@ func writeMockExecStream(w http.ResponseWriter, r *http.Request, stdout, stderr 
 	defer conn.Close()
 	_, _ = bufrw.WriteString("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
 	if len(stdout) > 0 {
-		stdoutW := stdcopy.NewStdWriter(bufrw, stdcopy.Stdout)
-		_, _ = stdoutW.Write(stdout)
+		_, _ = bufrw.Write(dockertest.Frame(stdcopy.Stdout, stdout))
 	}
 	if len(stderr) > 0 {
-		stderrW := stdcopy.NewStdWriter(bufrw, stdcopy.Stderr)
-		_, _ = stderrW.Write(stderr)
+		_, _ = bufrw.Write(dockertest.Frame(stdcopy.Stderr, stderr))
 	}
 	_ = bufrw.Flush()
 	if tc, ok := conn.(*net.TCPConn); ok {
@@ -45,12 +44,12 @@ func newMockDockerManagerForHandler(t *testing.T, handler http.Handler) *docker.
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
-	cli, err := client.NewClientWithOpts(
+	cli, err := client.New(
 		client.WithHost("tcp://"+srv.Listener.Addr().String()),
-		client.WithVersion("1.45"),
+		client.WithAPIVersion("1.45"),
 	)
 	if err != nil {
-		t.Fatalf("NewClientWithOpts: %v", err)
+		t.Fatalf("client.New: %v", err)
 	}
 	t.Cleanup(func() { _ = cli.Close() })
 	return docker.NewManagerWithClient(cli)

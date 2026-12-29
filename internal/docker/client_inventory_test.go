@@ -3,9 +3,9 @@ package docker
 import (
 	"testing"
 
-	dockertypes "github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/image"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/client"
 )
 
 func inventoryLabels(deploymentID, artifactType string) map[string]string {
@@ -20,8 +20,8 @@ func inventoryLabels(deploymentID, artifactType string) map[string]string {
 }
 
 func TestBuildDockerArtifactInventoryClassifiesProspectiveOwnership(t *testing.T) {
-	du := dockertypes.DiskUsage{
-		Containers: []*container.Summary{
+	du := client.DiskUsageResult{
+		Containers: client.ContainersDiskUsage{Items: []container.Summary{
 			{
 				ID:      "container-running",
 				Names:   []string{"/clank-api"},
@@ -37,8 +37,8 @@ func TestBuildDockerArtifactInventoryClassifiesProspectiveOwnership(t *testing.T
 				State:   container.StateExited,
 				Labels:  map[string]string{"clank.managed": "true"},
 			},
-		},
-		Images: []*image.Summary{
+		}},
+		Images: client.ImagesDiskUsage{Items: []image.Summary{
 			{
 				ID:       "sha256:owned",
 				RepoTags: []string{"clank-api:owned"},
@@ -52,7 +52,7 @@ func TestBuildDockerArtifactInventoryClassifiesProspectiveOwnership(t *testing.T
 				Size:     200,
 				Labels:   map[string]string{"clank.managed": "true"},
 			},
-		},
+		}},
 	}
 
 	inventory := buildDockerArtifactInventory(du, 10)
@@ -88,8 +88,8 @@ func TestBuildDockerArtifactInventoryClassifiesProspectiveOwnership(t *testing.T
 
 func TestBuildDockerArtifactInventoryReportsCanaryRegistrationID(t *testing.T) {
 	const canaryID = "6ba96be4-ab40-4d13-ac0b-b33aac0165ea"
-	du := dockertypes.DiskUsage{
-		Images: []*image.Summary{
+	du := client.DiskUsageResult{
+		Images: client.ImagesDiskUsage{Items: []image.Summary{
 			{
 				ID: "sha256:canary",
 				RepoTags: []string{
@@ -103,7 +103,7 @@ func TestBuildDockerArtifactInventoryReportsCanaryRegistrationID(t *testing.T) {
 					"private.secret":            "must-not-be-returned",
 				},
 			},
-		},
+		}},
 	}
 
 	inventory := buildDockerArtifactInventory(du, 10)
@@ -117,11 +117,11 @@ func TestBuildDockerArtifactInventoryReportsCanaryRegistrationID(t *testing.T) {
 }
 
 func TestBuildDockerArtifactInventoryTruncationFailsClosed(t *testing.T) {
-	du := dockertypes.DiskUsage{
-		Images: []*image.Summary{
+	du := client.DiskUsageResult{
+		Images: client.ImagesDiskUsage{Items: []image.Summary{
 			{ID: "sha256:b"},
 			{ID: "sha256:a"},
-		},
+		}},
 	}
 
 	inventory := buildDockerArtifactInventory(du, 1)

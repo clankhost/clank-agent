@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"net"
 
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
 )
 
 // PTYSession represents an attached interactive PTY exec session in a container.

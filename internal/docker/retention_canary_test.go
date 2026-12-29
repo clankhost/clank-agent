@@ -6,8 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	dockertypes "github.com/docker/docker/api/types"
 	dockerspec "github.com/moby/docker-image-spec/specs-go/v1"
+	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/client"
 )
 
 const testCanaryID = "12345678-1234-5678-1234-567812345678"
@@ -44,11 +45,11 @@ func TestRetentionCanaryIdentityRequiresExactRefIDAndLabels(t *testing.T) {
 	}
 	config := &dockerspec.DockerOCIImageConfig{}
 	config.Labels = retentionCanaryLabels(testCanaryID)
-	inspect := dockertypes.ImageInspect{
+	inspect := client.ImageInspectResult{InspectResponse: image.InspectResponse{
 		ID:       "sha256:" + strings.Repeat("a", 64),
 		RepoTags: []string{ref},
 		Config:   config,
-	}
+	}}
 
 	result, err := validateRetentionCanaryIdentity(
 		testCanaryID,

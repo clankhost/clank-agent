@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/clankhost/clank-agent/internal/docker"
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
 )
 
 // shellDocker runs helper scripts with a real shell against a temp directory,

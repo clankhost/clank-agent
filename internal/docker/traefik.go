@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/netip"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
 )
 
 const (
@@ -21,6 +21,11 @@ const (
 	traefikACMEStorage   = "--certificatesresolvers.letsencrypt.acme.storage=/acme/acme.json"
 )
 
+var (
+	httpPort  = network.MustParsePort("80/tcp")
+	httpsPort = network.MustParsePort("443/tcp")
+)
+
 // TraefikStatus describes the observed runtime configuration of clank-traefik.
 type TraefikStatus struct {
 	ContainerID      string
@@ -29,7 +34,7 @@ type TraefikStatus struct {
 	HasACMEStorage   bool
 	HasACMEMount     bool
 	Networks         []string
-	PortBindings     nat.PortMap
+	PortBindings     network.PortMap
 }
 
 // HasACMEConfig reports whether clank-traefik is running with both Let's Encrypt
@@ -41,16 +46,16 @@ func (s TraefikStatus) HasACMEConfig() bool {
 // missingBindIP returns the first of bindIPs that Traefik does not listen on,
 // or "" if it covers them all, listens on every interface, or is unknown.
 func (s TraefikStatus) missingBindIP(bindIPs []string) string {
-	bindings := s.PortBindings["80/tcp"]
+	bindings := s.PortBindings[httpPort]
 	if len(bindings) == 0 {
 		return ""
 	}
 	bound := make(map[string]bool, len(bindings))
 	for _, b := range bindings {
-		if b.HostIP == "" || b.HostIP == "0.0.0.0" {
+		if !b.HostIP.IsValid() || b.HostIP == netip.IPv4Unspecified() {
 			return ""
 		}
-		bound[b.HostIP] = true
+		bound[b.HostIP.String()] = true
 	}
 	for _, ip := range bindIPs {
 		if !bound[ip] {
@@ -60,7 +65,7 @@ func (s TraefikStatus) missingBindIP(bindIPs []string) string {
 	return ""
 }
 
-func traefikContainerConfig(ports nat.PortMap) (*container.Config, *container.HostConfig, *network.NetworkingConfig) {
+func traefikContainerConfig(ports network.PortMap) (*container.Config, *container.HostConfig, *network.NetworkingConfig) {
 	config := &container.Config{
 		Image: traefikImage,
 		Cmd: []string{
@@ -77,9 +82,9 @@ func traefikContainerConfig(ports nat.PortMap) (*container.Config, *container.Ho
 			"clank.traefik.acme": "true",
 			"clank.managed":      "true",
 		},
-		ExposedPorts: nat.PortSet{
-			"80/tcp":  {},
-			"443/tcp": {},
+		ExposedPorts: network.PortSet{
+			httpPort:  {},
+			httpsPort: {},
 		},
 	}
 
@@ -129,7 +134,7 @@ func (m *Manager) InspectTraefikConfig(ctx context.Context) (*TraefikStatus, err
 		return &TraefikStatus{}, nil
 	}
 
-	inspect, err := m.cli.ContainerInspect(ctx, id)
+	inspect, err := m.inspectContainer(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("inspecting traefik container %s: %w", id, err)
 	}
@@ -154,7 +159,7 @@ func (m *Manager) InspectTraefikConfig(ctx context.Context) (*TraefikStatus, err
 			break
 		}
 	}
-	if inspect.ContainerJSONBase != nil && inspect.HostConfig != nil {
+	if inspect.HostConfig != nil {
 		status.PortBindings = inspect.HostConfig.PortBindings
 	}
 	if inspect.NetworkSettings != nil {
@@ -198,6 +203,11 @@ func (m *Manager) ReconfigureTraefikACME(ctx context.Context, bindIPs []string) 
 		return nil
 	}
 
+	ports, err := traefikPortBindings(bindIPs)
+	if err != nil {
+		return err
+	}
+
 	log.Println("Preparing Traefik with ACME (Let's Encrypt)...")
 	if err := m.pullOrUseLocal(ctx, traefikImage); err != nil {
 		return fmt.Errorf("pulling traefik image: %w", err)
@@ -215,12 +225,12 @@ func (m *Manager) ReconfigureTraefikACME(ctx context.Context, bindIPs []string) 
 			status.Running, status.HasACMEChallenge, status.HasACMEStorage, status.HasACMEMount, missingIP)
 		if err := m.StopAndRemove(swapCtx, status.ContainerID); err != nil {
 			// It may already be stopped; an outdated proxy beats none.
-			_ = m.cli.ContainerStart(swapCtx, status.ContainerID, container.StartOptions{})
+			_ = m.StartContainer(swapCtx, status.ContainerID)
 			return fmt.Errorf("stopping traefik: %w", err)
 		}
 	}
 
-	containerID, err := m.startTraefik(swapCtx, traefikPortBindings(bindIPs))
+	containerID, err := m.startTraefik(swapCtx, ports)
 	if err != nil && missingIP != "" {
 		// Another process may hold the ports on the added address. The previous
 		// bindings are known to work, so don't leave the host without a proxy.
@@ -232,7 +242,7 @@ func (m *Manager) ReconfigureTraefikACME(ctx context.Context, bindIPs []string) 
 	}
 
 	// Verify port bindings took effect (Docker can silently skip bindings on conflict)
-	inspect, inspErr := m.cli.ContainerInspect(swapCtx, containerID)
+	inspect, inspErr := m.inspectContainer(swapCtx, containerID)
 	if inspErr == nil && inspect.NetworkSettings != nil {
 		bound := 0
 		for _, bindings := range inspect.NetworkSettings.Ports {
@@ -263,15 +273,15 @@ func (m *Manager) ReconfigureTraefikACME(ctx context.Context, bindIPs []string) 
 }
 
 // startTraefik creates and starts clank-traefik with the given port bindings.
-func (m *Manager) startTraefik(ctx context.Context, ports nat.PortMap) (string, error) {
+func (m *Manager) startTraefik(ctx context.Context, ports network.PortMap) (string, error) {
 	config, hostConfig, networkConfig := traefikContainerConfig(ports)
 
-	resp, err := m.cli.ContainerCreate(ctx, config, hostConfig, networkConfig, nil, traefikContainerName)
+	resp, err := m.createContainer(ctx, config, hostConfig, networkConfig, traefikContainerName)
 	if err != nil {
 		return "", fmt.Errorf("creating traefik container: %w", err)
 	}
-	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = m.cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+	if err := m.StartContainer(ctx, resp.ID); err != nil {
+		_ = m.forceRemoveContainer(ctx, resp.ID)
 		return "", fmt.Errorf("starting traefik container: %w", err)
 	}
 	return resp.ID, nil
@@ -281,22 +291,30 @@ func (m *Manager) startTraefik(ctx context.Context, ports nat.PortMap) (string, 
 // When bindIPs is set (e.g. Tailscale conflict), we bind each of them (for
 // external traffic) + 127.0.0.1 (for Tailscale Serve and local health checks).
 // When it is empty, we bind to 0.0.0.0 which already includes localhost.
-func traefikPortBindings(bindIPs []string) nat.PortMap {
+func traefikPortBindings(bindIPs []string) (network.PortMap, error) {
 	if len(bindIPs) == 0 {
-		return nat.PortMap{
-			"80/tcp":  {{HostIP: "", HostPort: "80"}},
-			"443/tcp": {{HostIP: "", HostPort: "443"}},
+		return network.PortMap{
+			httpPort:  {{HostPort: "80"}},
+			httpsPort: {{HostPort: "443"}},
+		}, nil
+	}
+	addrs := make([]netip.Addr, 0, len(bindIPs)+1)
+	for _, ip := range bindIPs {
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			return nil, fmt.Errorf("traefik bind address %q: %w", ip, err)
+		}
+		addrs = append(addrs, addr)
+	}
+	addrs = append(addrs, netip.AddrFrom4([4]byte{127, 0, 0, 1}))
+
+	ports := network.PortMap{}
+	for _, port := range []network.Port{httpPort, httpsPort} {
+		for _, addr := range addrs {
+			ports[port] = append(ports[port], network.PortBinding{HostIP: addr, HostPort: port.Port()})
 		}
 	}
-	ports := nat.PortMap{}
-	for _, port := range []string{"80", "443"} {
-		key := nat.Port(port + "/tcp")
-		for _, ip := range bindIPs {
-			ports[key] = append(ports[key], nat.PortBinding{HostIP: ip, HostPort: port})
-		}
-		ports[key] = append(ports[key], nat.PortBinding{HostIP: "127.0.0.1", HostPort: port})
-	}
-	return ports
+	return ports, nil
 }
 
 // HasACME reports whether the running Traefik instance has both ACME resolver

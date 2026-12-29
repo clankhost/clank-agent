@@ -10,7 +10,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 )
 
 // ImageMeta holds metadata extracted from a Docker image inspection.
@@ -52,7 +53,7 @@ const maxStartupLogBytes = 32 * 1024 // 32 KB cap
 
 // InspectImage extracts metadata from a Docker image.
 func (m *Manager) InspectImage(ctx context.Context, imageRef string) (*ImageMeta, error) {
-	inspect, _, err := m.cli.ImageInspectWithRaw(ctx, imageRef)
+	inspect, err := m.cli.ImageInspect(ctx, imageRef)
 	if err != nil {
 		return nil, fmt.Errorf("inspecting image %s: %w", imageRef, err)
 	}
@@ -62,7 +63,7 @@ func (m *Manager) InspectImage(ctx context.Context, imageRef string) (*ImageMeta
 	// Extract EXPOSE ports
 	if inspect.Config != nil {
 		for portSpec := range inspect.Config.ExposedPorts {
-			// portSpec is nat.Port, e.g. "8080/tcp" — extract the number before "/"
+			// portSpec is e.g. "8080/tcp" — extract the number before "/"
 			portStr := strings.Split(string(portSpec), "/")[0]
 			if p, err := strconv.Atoi(portStr); err == nil {
 				meta.ExposedPorts = append(meta.ExposedPorts, p)
@@ -99,7 +100,7 @@ func (m *Manager) InspectImage(ctx context.Context, imageRef string) (*ImageMeta
 
 // InspectContainer extracts state from a container.
 func (m *Manager) InspectContainer(ctx context.Context, containerID string) (*ContainerInspection, error) {
-	inspect, err := m.cli.ContainerInspect(ctx, containerID)
+	inspect, err := m.inspectContainer(ctx, containerID)
 	if err != nil {
 		return nil, fmt.Errorf("inspecting container %s: %w", containerID, err)
 	}
@@ -107,17 +108,19 @@ func (m *Manager) InspectContainer(ctx context.Context, containerID string) (*Co
 	ci := &ContainerInspection{}
 
 	if inspect.State != nil {
-		ci.State = inspect.State.Status
+		ci.State = string(inspect.State.Status)
 		ci.ExitCode = inspect.State.ExitCode
 		ci.OOMKilled = inspect.State.OOMKilled
 	}
 
 	if inspect.NetworkSettings != nil {
-		ci.IP = inspect.NetworkSettings.IPAddress
+		if ep, ok := inspect.NetworkSettings.Networks[network.NetworkBridge]; ok && ep.IPAddress.IsValid() {
+			ci.IP = ep.IPAddress.String()
+		}
 		for name, ep := range inspect.NetworkSettings.Networks {
 			ci.Networks = append(ci.Networks, name)
-			if ci.IP == "" && ep.IPAddress != "" {
-				ci.IP = ep.IPAddress
+			if ci.IP == "" && ep.IPAddress.IsValid() {
+				ci.IP = ep.IPAddress.String()
 			}
 		}
 		sort.Strings(ci.Networks)
@@ -129,14 +132,14 @@ func (m *Manager) InspectContainer(ctx context.Context, containerID string) (*Co
 // GetHealthStatus returns the Docker HEALTHCHECK status of a container:
 // "healthy", "unhealthy", "starting", or "" if no healthcheck is configured.
 func (m *Manager) GetHealthStatus(ctx context.Context, containerID string) string {
-	inspect, err := m.cli.ContainerInspect(ctx, containerID)
+	inspect, err := m.inspectContainer(ctx, containerID)
 	if err != nil {
 		return ""
 	}
 	if inspect.State == nil || inspect.State.Health == nil {
 		return ""
 	}
-	return inspect.State.Health.Status
+	return string(inspect.State.Health.Status)
 }
 
 // GetStartupLogs returns the last N lines of container logs, capped at 32KB.
@@ -146,7 +149,7 @@ func (m *Manager) GetStartupLogs(ctx context.Context, containerID string, lines 
 		lines = 100
 	}
 
-	reader, err := m.cli.ContainerLogs(ctx, containerID, container.LogsOptions{
+	reader, err := m.cli.ContainerLogs(ctx, containerID, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     false,

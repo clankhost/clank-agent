@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
 )
 
 func TestRunContainerRestartPolicy(t *testing.T) {
@@ -72,5 +73,40 @@ func TestContainerOutputOmitsTimestamps(t *testing.T) {
 	// The log collector parses timestamps, so ContainerLogs must keep them.
 	if len(timestamps) != 2 || timestamps[0] != "" || timestamps[1] != "1" {
 		t.Fatalf("timestamps params = %q, want [\"\" \"1\"]", timestamps)
+	}
+}
+
+// Docker before v25 allows several networks with one name, and then refuses to use any of them.
+func TestEnsureNetworkCreatesItOnce(t *testing.T) {
+	var mu sync.Mutex
+	created := 0
+	mgr := newTestDockerManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost:
+			created++
+			_, _ = w.Write([]byte(`{"Id":"net"}`))
+		case created == 0:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"network app not found"}`))
+		default:
+			_, _ = w.Write([]byte(`{"Name":"app","Id":"net"}`))
+		}
+	}))
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := mgr.EnsureNetwork(context.Background(), "app"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if created != 1 {
+		t.Errorf("created %d networks, want 1", created)
 	}
 }
