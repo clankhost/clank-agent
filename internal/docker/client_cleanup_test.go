@@ -44,6 +44,26 @@ func TestDiskUsageAsksNewDockerForItems(t *testing.T) {
 	}
 }
 
+func TestPruneBuildCacheKeepsItsLimitOnOldDocker(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Api-Version", "1.43")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/build/prune") && r.URL.Query().Get("keep-storage") != "1000" {
+			t.Errorf("query = %q, want keep-storage=1000", r.URL.RawQuery)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	cli, err := client.New(client.WithHost("tcp://" + srv.Listener.Addr().String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if _, err := NewManagerWithClient(cli).PruneBuildCache(context.Background(), 1000); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestApplyCleanupRemovesOnlyUnreferencedClankImagesAndBuildCache(t *testing.T) {
 	var removedImages []string
 	var prunedBuildCache bool

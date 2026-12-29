@@ -1843,6 +1843,14 @@ func (m *Manager) PruneBuildCache(ctx context.Context, keepStorageBytes int64) (
 	if m.cli == nil {
 		return 0, fmt.Errorf("docker client not initialized")
 	}
+	// BuildCachePrune names the limit for the API version it knows so far. Before
+	// a first request that is the newest one, and Docker older than v28 would
+	// ignore the limit and drop the whole cache.
+	if keepStorageBytes > 0 {
+		if _, err := m.cli.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
+			return 0, fmt.Errorf("pruning build cache: %w", err)
+		}
+	}
 	pruned, err := m.cli.BuildCachePrune(ctx, client.BuildCachePruneOptions{
 		ReservedSpace: keepStorageBytes,
 	})
