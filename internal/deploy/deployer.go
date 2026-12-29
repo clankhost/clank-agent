@@ -211,6 +211,8 @@ type Deployer struct {
 
 	// Optional test overrides for startup/cutover waits (zero = 2s default, negative = skip).
 	crashCheckDelay time.Duration
+	// startupProbeInterval is how often a starting app is checked (default 1s).
+	startupProbeInterval time.Duration
 	cutoverDelay    time.Duration
 }
 
@@ -1300,25 +1302,20 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 			}
 		}
 
-		// StartupGraceSeconds adds an initial sleep before probing begins.
-		if hc.StartupGraceSeconds > 0 {
-			log.Printf("Startup grace: waiting %ds before port probing...", hc.StartupGraceSeconds)
-			if opts.OnLog != nil {
-				opts.OnLog(fmt.Sprintf("Waiting %ds startup grace before probing port %d...", hc.StartupGraceSeconds, effectivePort))
-			}
-			select {
-			case <-ctx.Done():
-				return result, ctx.Err()
-			case <-time.After(time.Duration(hc.StartupGraceSeconds) * time.Second):
-			}
-		}
+		// StartupGraceSeconds extends how long the port may stay closed. Probe
+		// throughout, so an app that is ready early does not wait for the rest.
+		attemptEvery := time.Duration(interval) * time.Second
+		budget := time.Duration(max(hc.StartupGraceSeconds, 0))*time.Second + time.Duration(retries)*attemptEvery
+		probeEvery := min(d.startupProbeEvery(), attemptEvery)
+		waitStart := time.Now()
+		lastReport := waitStart
 
-		log.Printf("Port probe config: retries=%d interval=%ds (total ~%ds)", retries, interval, retries*interval)
-		for attempt := 1; attempt <= retries; attempt++ {
+		log.Printf("Port probe config: up to %s, every %s", budget, probeEvery)
+		for time.Since(waitStart) < budget {
 			select {
 			case <-ctx.Done():
 				return result, ctx.Err()
-			case <-time.After(time.Duration(interval) * time.Second):
+			case <-time.After(probeEvery):
 			}
 
 			// Check container liveness — fail fast if container crashed
@@ -1340,7 +1337,8 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 
 			proto := docker.ProbePort(ctx, ip, effectivePort)
 			if proto == "http" || (proto == "tcp" && injectedHealthcheck == nil) {
-				log.Printf("Port %d now responding (%s) on attempt %d", effectivePort, proto, attempt)
+				waited := time.Since(waitStart).Round(time.Second)
+				log.Printf("Port %d now responding (%s) after %s", effectivePort, proto, waited)
 				promote()
 				if proto == "http" {
 					probePath := hc.Path
@@ -1350,12 +1348,12 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 					d.prepareTraefikForRouting(ctx, opts)
 					d.waitForTraefikReady(ctx, opts, probePath, opts.OnLog)
 				}
-				onProgress("active", fmt.Sprintf("Deployment active (%s port responding, attempt %d)", proto, attempt), shortID(containerID, 12), containerName)
+				onProgress("active", fmt.Sprintf("Deployment active (%s port responding after %s)", proto, waited), shortID(containerID, 12), containerName)
 				return result, nil
 			}
 			if proto == "tcp" && injectedHealthcheck != nil {
 				// TCP port open but we have an injected HEALTHCHECK — wait for Docker healthy
-				log.Printf("Port %d responding (TCP) on attempt %d, waiting for Docker HEALTHCHECK...", effectivePort, attempt)
+				log.Printf("Port %d responding (TCP), waiting for Docker HEALTHCHECK...", effectivePort)
 				if err := d.waitForDockerHealthy(ctx, containerID, 60*time.Second, opts.OnLog); err != nil {
 					logs, _ := d.docker.GetStartupLogs(ctx, containerID, 100)
 					result.StartupLogs = logs
@@ -1365,9 +1363,14 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 				onProgress("active", "Deployment active (database health check passed)", shortID(containerID, 12), containerName)
 				return result, nil
 			}
-			log.Printf("Port %d still closed (attempt %d/%d)", effectivePort, attempt, retries)
+			if time.Since(lastReport) < attemptEvery {
+				continue
+			}
+			lastReport = time.Now()
+			msg := fmt.Sprintf("Port %d still closed, container running (waited %s of up to %s)", effectivePort, time.Since(waitStart).Round(time.Second), budget)
+			log.Print(msg)
 			if opts.OnLog != nil {
-				opts.OnLog(fmt.Sprintf("Port %d still closed, container running (attempt %d/%d)", effectivePort, attempt, retries))
+				opts.OnLog(msg)
 			}
 		}
 
@@ -1394,7 +1397,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts DeployOpts, onProgress Progr
 		log.Printf("Stopping failed container %s — port never opened", containerName)
 		discard()
 
-		errMsg := fmt.Sprintf("port %d never opened after %d attempts (~%ds total)", effectivePort, retries, retries*interval)
+		errMsg := fmt.Sprintf("port %d never opened after %s", effectivePort, budget)
 		if len(openPorts) > 0 {
 			errMsg += fmt.Sprintf(". Detected open ports: %s — update your port setting?", strings.Join(openPorts, ", "))
 		}
@@ -1725,17 +1728,18 @@ func (d *Deployer) checkReplicaHTTPHealth(
 		hc.TimeoutSeconds = 5
 	}
 
-	if hc.StartupGraceSeconds > 0 {
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(time.Duration(hc.StartupGraceSeconds) * time.Second):
-		}
-	}
-
 	healthURL, err := buildHealthURL(ip, port, hc.Path)
 	if err != nil {
 		return 0, err
+	}
+	if ready, err := d.waitStartupGrace(ctx, healthURL, hc); err != nil {
+		return 0, err
+	} else if ready {
+		log.Printf("Health check passed for %s during startup", containerName)
+		if onLog != nil {
+			onLog(fmt.Sprintf("Health check passed for %s", containerName))
+		}
+		return 1, nil
 	}
 	for attempt := 1; attempt <= hc.Retries; attempt++ {
 		if onLog != nil {
@@ -1795,6 +1799,49 @@ func (d *Deployer) waitForDockerHealthy(ctx context.Context, containerID string,
 	return fmt.Errorf("timed out waiting for Docker HEALTHCHECK to pass after %v", timeout)
 }
 
+// startupPasses is how many health checks in a row must pass before the startup
+// grace period ends early. One pass is not enough: an app can answer once and
+// then crash.
+const startupPasses = 3
+
+func (d *Deployer) startupProbeEvery() time.Duration {
+	if d.startupProbeInterval > 0 {
+		return d.startupProbeInterval
+	}
+	return time.Second
+}
+
+// waitStartupGrace waits up to hc.StartupGraceSeconds for the app to become
+// healthy. Failures during the grace period do not count against the retries;
+// it returns false when the time is up and the normal checks should decide.
+func (d *Deployer) waitStartupGrace(ctx context.Context, healthURL string, hc HealthConfig) (bool, error) {
+	if hc.StartupGraceSeconds <= 0 {
+		return false, nil
+	}
+	log.Printf("Waiting up to %ds for startup...", hc.StartupGraceSeconds)
+	deadline := time.Now().Add(time.Duration(hc.StartupGraceSeconds) * time.Second)
+	passes := 0
+	for {
+		if checkHTTPHealth(healthURL, hc.TimeoutSeconds) {
+			passes++
+		} else {
+			passes = 0
+		}
+		if passes >= startupPasses {
+			return true, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(min(d.startupProbeEvery(), remaining)):
+		}
+	}
+}
+
 // runHTTPHealthChecks performs traditional HTTP health checks. The caller removes
 // the container on failure.
 // Returns the DeployResult, the 1-based attempt number that succeeded, and any error.
@@ -1816,19 +1863,18 @@ func (d *Deployer) runHTTPHealthChecks(
 		hc.TimeoutSeconds = 5
 	}
 
-	// Startup grace period
-	if hc.StartupGraceSeconds > 0 {
-		log.Printf("Waiting %ds startup grace...", hc.StartupGraceSeconds)
-		select {
-		case <-ctx.Done():
-			return result, 0, ctx.Err()
-		case <-time.After(time.Duration(hc.StartupGraceSeconds) * time.Second):
-		}
-	}
-
 	healthURL, err := buildHealthURL(ip, port, hc.Path)
 	if err != nil {
 		return result, 0, err
+	}
+	if ready, err := d.waitStartupGrace(ctx, healthURL, hc); err != nil {
+		return result, 0, err
+	} else if ready {
+		log.Print("Health check passed during startup")
+		if onLog != nil {
+			onLog(fmt.Sprintf("Health check %s passed", hc.Path))
+		}
+		return result, 1, nil
 	}
 
 	for attempt := 1; attempt <= hc.Retries; attempt++ {
