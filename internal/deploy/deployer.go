@@ -1745,7 +1745,7 @@ func (d *Deployer) checkReplicaHTTPHealth(
 		if onLog != nil {
 			onLog(fmt.Sprintf("Health check %s (%s) attempt %d/%d...", hc.Path, containerName, attempt, hc.Retries))
 		}
-		if checkHTTPHealth(healthURL, hc.TimeoutSeconds) {
+		if checkHTTPHealth(ctx, healthURL, time.Duration(hc.TimeoutSeconds)*time.Second) {
 			log.Printf("Health check passed for %s on attempt %d", containerName, attempt)
 			if onLog != nil {
 				onLog(fmt.Sprintf("Health check passed for %s (attempt %d)", containerName, attempt))
@@ -1820,24 +1820,31 @@ func (d *Deployer) waitStartupGrace(ctx context.Context, healthURL string, hc He
 	}
 	log.Printf("Waiting up to %ds for startup...", hc.StartupGraceSeconds)
 	deadline := time.Now().Add(time.Duration(hc.StartupGraceSeconds) * time.Second)
+	timeout := time.Duration(hc.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	passes := 0
 	for {
-		if checkHTTPHealth(healthURL, hc.TimeoutSeconds) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false, ctx.Err()
+		}
+		if checkHTTPHealth(ctx, healthURL, min(timeout, remaining)) {
 			passes++
 		} else {
 			passes = 0
 		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		if passes >= startupPasses {
 			return true, nil
-		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return false, nil
 		}
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
-		case <-time.After(min(d.startupProbeEvery(), remaining)):
+		case <-time.After(min(d.startupProbeEvery(), max(time.Until(deadline), 0))):
 		}
 	}
 }
@@ -1881,7 +1888,7 @@ func (d *Deployer) runHTTPHealthChecks(
 		if onLog != nil {
 			onLog(fmt.Sprintf("Health check %s attempt %d/%d...", hc.Path, attempt, hc.Retries))
 		}
-		healthy := checkHTTPHealth(healthURL, hc.TimeoutSeconds)
+		healthy := checkHTTPHealth(ctx, healthURL, time.Duration(hc.TimeoutSeconds)*time.Second)
 		if healthy {
 			log.Printf("Health check passed on attempt %d", attempt)
 			if onLog != nil {
@@ -2096,9 +2103,12 @@ func autoDetectHealthPath(ip string, port int) string {
 	return ""
 }
 
-func checkHTTPHealth(url string, timeoutSec int) bool {
+func checkHTTPHealth(ctx context.Context, url string, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	client := &http.Client{
-		Timeout: time.Duration(timeoutSec) * time.Second,
+		Timeout: timeout,
 		// Don't follow redirects — a 302 proves the server is running.
 		// Following redirects can fail when the target is HTTPS but the
 		// container only speaks HTTP (TLS handshake → 400 Bad Request).
@@ -2106,7 +2116,11 @@ func checkHTTPHealth(url string, timeoutSec int) bool {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}

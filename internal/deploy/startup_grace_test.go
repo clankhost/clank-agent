@@ -125,3 +125,34 @@ func TestLateOpeningPortIsNoticedQuickly(t *testing.T) {
 		t.Fatalf("deploy took %s", took)
 	}
 }
+
+// A deploy cancelled while a check is running must not be reported as healthy.
+func TestStartupGraceStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == startupPasses {
+			cancel()
+		}
+	}))
+	defer srv.Close()
+	ready, err := graceDeployer().waitStartupGrace(ctx, srv.URL, HealthConfig{StartupGraceSeconds: 30})
+	if ready || err == nil {
+		t.Fatalf("ready=%v err=%v, want a cancelled wait", ready, err)
+	}
+}
+
+func TestStartupGraceIsNotExtendedByAHangingCheck(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(8 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	start := time.Now()
+	ready, _ := graceDeployer().waitStartupGrace(context.Background(), srv.URL, HealthConfig{StartupGraceSeconds: 1, TimeoutSeconds: 20})
+	if took := time.Since(start); ready || took > 4*time.Second {
+		t.Fatalf("ready=%v after %s, want about 1s", ready, took)
+	}
+}
