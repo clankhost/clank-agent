@@ -115,6 +115,7 @@ func SendHeartbeat(stream ConnectStream, info *sysinfo.Info, containers []sysinf
 					ProxyVersion:          info.ProxyVersion,
 					ProxyLatestVersion:    info.ProxyLatestVersion,
 					ProxyUpdateError:      info.ProxyUpdateError,
+					ProxyUpdateCommandId:  info.ProxyUpdateCommandID,
 				},
 				Containers: protoContainers,
 			},

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
 	"github.com/clankhost/clank-agent/internal/build"
 	"github.com/clankhost/clank-agent/internal/certs"
 	"github.com/clankhost/clank-agent/internal/certwatch"
@@ -21,7 +22,6 @@ import (
 	"github.com/clankhost/clank-agent/internal/metrics"
 	"github.com/clankhost/clank-agent/internal/selfupdate"
 	"github.com/clankhost/clank-agent/internal/sysinfo"
-	clankv1 "github.com/clankhost/clank-agent/gen/clank/v1"
 	"google.golang.org/grpc"
 )
 
@@ -501,7 +501,8 @@ func (a *Agent) collectInfo(ctx context.Context) (*sysinfo.Info, []sysinfo.Conta
 	info := sysinfo.Collect()
 	info.AgentVersion = a.agentVersion
 	info.ProxyLatestVersion = docker.TraefikLatestVersion()
-	info.ProxyUpdateError = a.handler.proxyUpdater.LastError()
+	failure := a.handler.proxyUpdater.LastFailure()
+	info.ProxyUpdateError, info.ProxyUpdateCommandID = failure.Error, failure.CommandID
 
 	// Collect managed container statuses for heartbeat with a bounded timeout
 	// so a slow Docker daemon never stalls the heartbeat loop.

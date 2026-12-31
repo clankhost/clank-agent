@@ -26,6 +26,8 @@ const (
 	maxProbes     = 16 // at the same time
 	settleTimeout = 30 * time.Second
 	retryInterval = time.Second
+	// Reconnecting must not hold up deploys forever if Docker hangs.
+	reconnectTimeout = time.Minute
 
 	// No route matches this name, so any answer shows that Traefik is up.
 	nobody = "clank-update-check.invalid"
@@ -36,7 +38,7 @@ var hostRuleRe = regexp.MustCompile("Host\\(`([^`]+)`\\)")
 // Docker is the part of docker.Manager the updater needs.
 type Docker interface {
 	ListManagedContainers(ctx context.Context) ([]docker.ContainerInfo, error)
-	UpdateTraefik(ctx context.Context, verify func(context.Context) error) error
+	UpdateTraefik(ctx context.Context, prepare, verify func(context.Context) error) error
 }
 
 // Updater runs one update at a time and remembers why the last one failed.
@@ -51,7 +53,12 @@ type Updater struct {
 
 	running sync.Mutex
 	mu      sync.Mutex
-	lastErr string
+	failure Failure
+}
+
+// Failure is why an update was undone, and which command asked for it.
+type Failure struct {
+	CommandID, Error string
 }
 
 func New(d Docker) *Updater {
@@ -63,27 +70,27 @@ func New(d Docker) *Updater {
 	}
 }
 
-// LastError says why the last update failed, or is empty.
-func (u *Updater) LastError() string {
+// LastFailure describes the last update if it failed, and is empty otherwise.
+func (u *Updater) LastFailure() Failure {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.lastErr
+	return u.failure
 }
 
-func (u *Updater) setError(msg string) {
+func (u *Updater) setFailure(f Failure) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.lastErr = msg
+	u.failure = f
 }
 
 // Update moves Traefik to the version tested with this agent. The previous
 // version is running again if it returns an error.
-func (u *Updater) Update(ctx context.Context) error {
+func (u *Updater) Update(ctx context.Context, commandID string) error {
 	if !u.running.TryLock() {
 		return errors.New("a Traefik update is already running")
 	}
 	defer u.running.Unlock()
-	u.setError("")
+	u.setFailure(Failure{})
 
 	err := u.update(ctx)
 	if errors.Is(err, docker.ErrTraefikCurrent) {
@@ -91,31 +98,44 @@ func (u *Updater) Update(ctx context.Context) error {
 	}
 	if err != nil {
 		log.Printf("[proxy-update] %v", err)
-		u.setError(err.Error())
+		u.setFailure(Failure{CommandID: commandID, Error: err.Error()})
 	}
 	return err
 }
 
 func (u *Updater) update(ctx context.Context) error {
-	containers, err := u.docker.ListManagedContainers(ctx)
-	if err != nil {
-		return err
-	}
-	if !u.probe(ctx, nobody).responded() {
-		return errors.New("traefik does not answer on this server, so an update could not be checked")
-	}
-	before := u.probeAll(ctx, siteHosts(containers))
-	defer func() {
-		if u.Reconnect != nil {
-			u.Reconnect(context.WithoutCancel(ctx))
+	var before map[string]answer
+	// Asked right before the swap: sites can come and go while the new version
+	// downloads, and that is not the update's fault.
+	prepare := func(ctx context.Context) error {
+		containers, err := u.docker.ListManagedContainers(ctx)
+		if err != nil {
+			return err
 		}
-	}()
-	return u.docker.UpdateTraefik(ctx, func(ctx context.Context) error {
-		if u.Reconnect != nil {
-			u.Reconnect(ctx)
+		if !u.probe(ctx, nobody).responded() {
+			return errors.New("traefik does not answer on this server, so an update could not be checked")
 		}
+		before = u.probeAll(ctx, siteHosts(containers))
+		return ctx.Err() // cut short, the answers say nothing
+	}
+	err := u.docker.UpdateTraefik(ctx, prepare, func(ctx context.Context) error {
+		u.reconnect(ctx)
 		return u.waitForSites(ctx, before)
 	})
+	if before != nil {
+		// Apps deployed during the swap may have joined the container that is gone.
+		u.reconnect(context.WithoutCancel(ctx))
+	}
+	return err
+}
+
+func (u *Updater) reconnect(ctx context.Context) {
+	if u.Reconnect == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, reconnectTimeout)
+	defer cancel()
+	u.Reconnect(ctx)
 }
 
 // waitForSites returns once everything that worked before works again.
@@ -132,14 +152,13 @@ func (u *Updater) waitForSites(ctx context.Context, before map[string]answer) er
 	total := len(left) - 1
 	for {
 		after := u.probeAll(ctx, left)
-		if ctx.Err() == nil {
-			left = slices.DeleteFunc(left, func(host string) bool {
-				if host == nobody {
-					return after[host].responded()
-				}
-				return !after[host].worseThan(before[host])
-			})
-		}
+		left = slices.DeleteFunc(left, func(host string) bool {
+			if host == nobody {
+				return after[host].responded()
+			}
+			return !after[host].worseThan(before[host])
+		})
+		left = u.withoutStopped(ctx, left)
 		if len(left) == 0 {
 			log.Printf("[proxy-update] All %d sites that worked before still work", total)
 			return nil
@@ -150,6 +169,21 @@ func (u *Updater) waitForSites(ctx context.Context, before map[string]answer) er
 		case <-time.After(u.retry):
 		}
 	}
+}
+
+// withoutStopped drops hosts whose app was stopped or deleted since the swap.
+func (u *Updater) withoutStopped(ctx context.Context, hosts []string) []string {
+	if len(hosts) == 0 {
+		return hosts
+	}
+	containers, err := u.docker.ListManagedContainers(ctx)
+	if err != nil {
+		return hosts
+	}
+	current := siteHosts(containers)
+	return slices.DeleteFunc(hosts, func(host string) bool {
+		return host != nobody && !slices.Contains(current, host)
+	})
 }
 
 func (u *Updater) probeAll(ctx context.Context, hosts []string) map[string]answer {

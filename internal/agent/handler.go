@@ -1525,7 +1525,7 @@ func (h *CommandHandler) HandleMaintenance(ctx context.Context, stream grpcclien
 			cmd.GetRetentionCanaryImageRef(),
 		)
 	case clankv1.MaintenanceCommand_UPDATE_PROXY:
-		err = h.proxyUpdater.Update(ctx)
+		err = h.proxyUpdater.Update(ctx, cmd.GetCommandId())
 	default:
 		err = fmt.Errorf("unknown maintenance action: %v", cmd.GetAction())
 	}

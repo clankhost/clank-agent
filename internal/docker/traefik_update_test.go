@@ -24,6 +24,8 @@ type proxyContainer struct {
 	name, version string
 	running       bool
 	cmd           []string
+	env           []string
+	acme          string // the volume with its certificates
 }
 
 // proxyDaemon fakes a Docker daemon that remembers its containers by ID.
@@ -32,13 +34,14 @@ type proxyDaemon struct {
 	containers map[string]*proxyContainer
 	calls      []string
 	fail       string // "<action> <id>" to refuse
+	failTimes  int    // how often to refuse it, 0 for always
 	restored   string // what was copied back into a container
 }
 
 func newProxyDaemon(version string) *proxyDaemon {
 	config, _, _ := traefikContainerConfig(nil)
 	return &proxyDaemon{containers: map[string]*proxyContainer{
-		"old": {name: traefikContainerName, version: version, running: true, cmd: config.Cmd},
+		"old": {name: traefikContainerName, version: version, running: true, cmd: config.Cmd, env: append(config.Env, "PATH=/bin", "FROM_IMAGE=1"), acme: traefikACMEVolume},
 	}}
 }
 
@@ -52,6 +55,9 @@ func (d *proxyDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	call := func(name string) bool {
 		d.calls = append(d.calls, name+" "+id)
 		if d.fail == name+" "+id {
+			if d.failTimes--; d.failTimes == 0 {
+				d.fail = ""
+			}
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"message":"simulated failure"}`))
 			return false
@@ -59,6 +65,8 @@ func (d *proxyDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	switch {
+	case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+		_, _ = w.Write([]byte(`{"Id":"sha256:image","Config":{"Env":["PATH=/bin","FROM_IMAGE=1"]}}`))
 	case path == "json":
 		var list []map[string]any
 		for id, c := range d.containers {
@@ -77,9 +85,9 @@ func (d *proxyDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"Id":"new"}`))
 	case c != nil && action == "json":
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"Id": id, "State": map[string]any{"Running": c.running},
-			"Config":          map[string]any{"Cmd": c.cmd, "Labels": map[string]string{traefikVersionLabel: c.version}},
-			"Mounts":          []any{map[string]any{"Destination": traefikACMEMount}},
+			"Id": id, "Image": "sha256:image", "State": map[string]any{"Running": c.running},
+			"Config":          map[string]any{"Cmd": c.cmd, "Env": c.env, "Labels": map[string]string{traefikVersionLabel: c.version}},
+			"Mounts":          []any{map[string]any{"Type": "volume", "Name": c.acme, "Destination": traefikACMEMount}},
 			"NetworkSettings": map[string]any{"Networks": map[string]any{servicesNetwork: map[string]any{}}},
 		})
 	case c != nil && action == "stop":
@@ -127,7 +135,9 @@ func TestUpdateTraefik(t *testing.T) {
 	for _, tc := range []struct {
 		name, version, fail string
 		verify              error
-		arg                 string
+		custom              func(old *proxyContainer)
+		failTimes           int
+		prepare             error
 		wantErr             bool
 		wantServing         string
 		wantStopped         bool // the old one was interrupted
@@ -135,26 +145,39 @@ func TestUpdateTraefik(t *testing.T) {
 		{name: "updates", version: "3.6.25", wantServing: "new", wantStopped: true},
 		{name: "a site breaks", version: "3.6.25", verify: broken, wantErr: true, wantServing: "old", wantStopped: true},
 		{name: "new one does not start", version: "3.6.25", fail: "start new", wantErr: true, wantServing: "old", wantStopped: true},
+		{name: "new one is hard to remove", version: "3.6.25", fail: "remove new", failTimes: 1, verify: broken, wantErr: true, wantServing: "old", wantStopped: true},
+		{name: "old one is hard to remove", version: "3.6.25", fail: "remove old", failTimes: 1, wantServing: "new", wantStopped: true},
+		{name: "sites cannot be checked", version: "3.6.25", prepare: broken, wantErr: true, wantServing: "old"},
 		{name: "old one cannot be removed", version: "3.6.25", fail: "remove old", wantErr: true, wantServing: "old", wantStopped: true},
 		{name: "new one cannot be created", version: "3.6.25", fail: "create new", wantErr: true, wantServing: "old"},
 		{name: "same version", version: traefikVersion, wantErr: true, wantServing: "old"},
 		{name: "newer version", version: "4.0.0", wantErr: true, wantServing: "old"},
 		{name: "unknown version", version: "", wantErr: true, wantServing: "old"},
-		{name: "set up by hand", version: "3.6.25", arg: "--api.dashboard=true", wantErr: true, wantServing: "old"},
+		{name: "own option", version: "3.6.25", custom: func(c *proxyContainer) { c.cmd = append(c.cmd, "--api.dashboard=true") }, wantErr: true, wantServing: "old"},
+		{name: "own variable", version: "3.6.25", custom: func(c *proxyContainer) { c.env = append(c.env, "CF_DNS_API_TOKEN=secret") }, wantErr: true, wantServing: "old"},
+		{name: "own certificate volume", version: "3.6.25", custom: func(c *proxyContainer) { c.acme = "mine" }, wantErr: true, wantServing: "old"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			d := newProxyDaemon(tc.version)
-			d.fail = tc.fail
-			if tc.arg != "" {
-				d.containers["old"].cmd = append(d.containers["old"].cmd, tc.arg)
+			d.fail, d.failTimes = tc.fail, tc.failTimes
+			if tc.custom != nil {
+				tc.custom(d.containers["old"])
 			}
 			err := newTestDockerManager(t, d).UpdateTraefik(context.Background(), func(context.Context) error {
+				if id, _ := d.serving(); id != "old" {
+					t.Errorf("sites looked at while %q serves", id)
+				}
+				return tc.prepare
+			}, func(context.Context) error {
 				if id, _ := d.serving(); id != "new" {
 					t.Errorf("sites checked against %q", id)
 				}
 				return tc.verify
 			})
+			if err != nil && strings.Contains(err.Error(), "secret") {
+				t.Errorf("shows a variable's value: %v", err)
+			}
 			if (err != nil) != tc.wantErr || tc.verify != nil && !errors.Is(err, tc.verify) {
 				t.Fatalf("err = %v", err)
 			}
@@ -167,7 +190,7 @@ func TestUpdateTraefik(t *testing.T) {
 			if tc.verify != nil && d.restored != "certificates" {
 				t.Errorf("certificates put back: %q", d.restored)
 			}
-			if len(d.containers) != 1 && tc.fail == "" {
+			if len(d.containers) != 1 && d.fail == "" {
 				t.Errorf("left %d containers", len(d.containers))
 			}
 		})
@@ -185,7 +208,7 @@ func TestInterruptedTraefikUpdateIsCleanedUp(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newProxyDaemon("3.6.25")
-			d.containers["new"] = &proxyContainer{name: traefikNextName, version: traefikVersion, running: true, cmd: d.containers["old"].cmd}
+			d.containers["new"] = &proxyContainer{name: traefikNextName, version: traefikVersion, running: true, cmd: d.containers["old"].cmd, acme: traefikACMEVolume}
 			d.containers["old"].running = false
 			if !tc.oldLeft {
 				delete(d.containers, "old")
@@ -306,20 +329,21 @@ func TestRealTraefikUpdate(t *testing.T) {
 	expect("3.6.25")
 	must(m.CopyToContainer(ctx, created.ID, traefikACMEMount, tarOf(t, "marker", "kept")))
 
+	ready := func(context.Context) error { return nil }
 	broken := errors.New("pretend a site broke")
-	if err := m.UpdateTraefik(ctx, func(ctx context.Context) error { return errors.Join(waitForSite(ctx), broken) }); !errors.Is(err, broken) {
+	if err := m.UpdateTraefik(ctx, ready, func(ctx context.Context) error { return errors.Join(waitForSite(ctx), broken) }); !errors.Is(err, broken) {
 		t.Fatalf("err = %v", err)
 	}
 	expect("3.6.25")
 
 	start := time.Now()
-	must(m.UpdateTraefik(ctx, func(ctx context.Context) error {
+	must(m.UpdateTraefik(ctx, ready, func(ctx context.Context) error {
 		err := waitForSite(ctx)
 		t.Logf("site answered again %s into the update", time.Since(start).Round(10*time.Millisecond))
 		return err
 	}))
 	expect(traefikVersion)
-	if err := m.UpdateTraefik(ctx, nil); !errors.Is(err, ErrTraefikCurrent) {
+	if err := m.UpdateTraefik(ctx, nil, nil); !errors.Is(err, ErrTraefikCurrent) {
 		t.Fatalf("err = %v", err)
 	}
 	kept, err := m.CopyFromContainer(ctx, m.FindTraefikContainer(ctx), traefikACMEMount+"/marker")

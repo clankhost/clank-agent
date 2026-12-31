@@ -17,6 +17,7 @@ import (
 type fakeDocker struct {
 	updated bool
 	err     error
+	stopped string // a site that is stopped after the swap
 }
 
 func (f *fakeDocker) ListManagedContainers(context.Context) ([]docker.ContainerInfo, error) {
@@ -25,16 +26,23 @@ func (f *fakeDocker) ListManagedContainers(context.Context) ([]docker.ContainerI
 			"traefik.enable": "true", "traefik.http.routers.a.rule": rule,
 		}}
 	}
+	good := "running"
+	if f.updated && f.stopped == "good.test" {
+		good = "exited"
+	}
 	return []docker.ContainerInfo{
-		site("running", "Host(`good.test`)"),
+		site(good, "Host(`good.test`)"),
 		site("running", "Host(`Down.test`) && PathPrefix(`/x`)"),
 		site("exited", "Host(`stopped.test`)"),
 	}, nil
 }
 
-func (f *fakeDocker) UpdateTraefik(ctx context.Context, verify func(context.Context) error) error {
+func (f *fakeDocker) UpdateTraefik(ctx context.Context, prepare, verify func(context.Context) error) error {
 	if f.err != nil {
 		return f.err
+	}
+	if err := prepare(ctx); err != nil {
+		return err
 	}
 	f.updated = true
 	return verify(ctx)
@@ -81,12 +89,12 @@ func TestUpdate(t *testing.T) {
 			}
 			reconnected := 0
 			u.Reconnect = func(context.Context) { reconnected++ }
-			err := u.Update(context.Background())
+			err := u.Update(context.Background(), "cmd-1")
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr) || strings.Contains(err.Error(), "down.test")) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
-			if got := u.LastError(); (got != "") != (tc.wantErr != "") {
-				t.Errorf("LastError() = %q", got)
+			if got := u.LastFailure(); (got.Error != "") != (tc.wantErr != "") || (got.CommandID == "cmd-1") != (tc.wantErr != "") {
+				t.Errorf("LastFailure() = %+v", got)
 			}
 			if reconnected != 2 {
 				t.Errorf("reconnected %d times", reconnected)
@@ -95,11 +103,42 @@ func TestUpdate(t *testing.T) {
 	}
 }
 
+func TestSiteStoppedDuringTheUpdateDoesNotUndoIt(t *testing.T) {
+	d := &fakeDocker{stopped: "good.test"}
+	u := New(d)
+	u.settle, u.retry = 150*time.Millisecond, 5*time.Millisecond
+	u.probe = func(_ context.Context, host string) answer {
+		if host == nobody || host == "good.test" && d.updated {
+			return answer{http: 404}
+		}
+		return answer{http: 200}
+	}
+	if err := u.Update(context.Background(), "cmd-1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSlowSitesThatAnsweredCount(t *testing.T) {
+	u := New(&fakeDocker{})
+	u.settle = 20 * time.Millisecond
+	u.probe = func(ctx context.Context, host string) answer {
+		if host == "down.test" {
+			<-ctx.Done() // the last site keeps the round going until time is up
+		}
+		return answer{http: 200}
+	}
+	before := map[string]answer{"good.test": {http: 200}, "down.test": {http: 200, https: 200}}
+	err := u.waitForSites(context.Background(), before)
+	if err == nil || strings.Contains(err.Error(), "good.test") || !strings.Contains(err.Error(), "down.test") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestUpdateRefusesWhatItCannotCheck(t *testing.T) {
 	d := &fakeDocker{}
 	u := New(d)
 	u.probe = func(context.Context, string) answer { return answer{} }
-	if err := u.Update(context.Background()); err == nil || d.updated {
+	if err := u.Update(context.Background(), "cmd-1"); err == nil || d.updated {
 		t.Fatalf("err = %v, updated = %v", err, d.updated)
 	}
 }
@@ -107,11 +146,11 @@ func TestUpdateRefusesWhatItCannotCheck(t *testing.T) {
 func TestUpToDateIsNotAnError(t *testing.T) {
 	u := New(&fakeDocker{err: docker.ErrTraefikCurrent})
 	u.probe = func(context.Context, string) answer { return answer{http: 404} }
-	if err := u.Update(context.Background()); err != nil || u.LastError() != "" {
-		t.Fatalf("err = %v, last = %q", err, u.LastError())
+	if err := u.Update(context.Background(), "cmd-1"); err != nil || u.LastFailure() != (Failure{}) {
+		t.Fatalf("err = %v, last = %+v", err, u.LastFailure())
 	}
 	u.docker = &fakeDocker{err: errors.New("no")}
-	if err := u.Update(context.Background()); err == nil || u.LastError() == "" {
+	if err := u.Update(context.Background(), "cmd-1"); err == nil || u.LastFailure().Error == "" {
 		t.Fatal("a failure was not remembered")
 	}
 }

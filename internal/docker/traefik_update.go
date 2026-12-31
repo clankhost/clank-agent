@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 )
 
@@ -24,6 +25,9 @@ const (
 	traefikDrainSeconds = 5
 	maxACMEFileBytes    = 64 << 20
 	restoreTimeout      = time.Minute
+	// Covers the swap and checking the sites.
+	traefikUpdateTimeout = 3 * time.Minute
+	removeAttempts       = 3
 )
 
 // ErrTraefikCurrent means there is nothing to update.
@@ -33,11 +37,12 @@ var ErrTraefikCurrent = errors.New("traefik is up to date")
 func TraefikLatestVersion() string { return traefikVersion }
 
 // UpdateTraefik replaces a running Traefik with the version tested with this
-// agent. verify runs while the new one serves traffic; if it fails, the old
+// agent. prepare runs right before the old one stops; if it fails, nothing
+// changes. verify runs while the new one serves traffic; if it fails, the old
 // container is started again. Its addresses, networks and certificates carry
 // over. Sites are unreachable from when the old one stops until the new one
 // has loaded its routes, usually a few seconds.
-func (m *Manager) UpdateTraefik(ctx context.Context, verify func(context.Context) error) error {
+func (m *Manager) UpdateTraefik(ctx context.Context, prepare, verify func(context.Context) error) error {
 	m.traefikMu.Lock()
 	defer m.traefikMu.Unlock()
 
@@ -54,13 +59,15 @@ func (m *Manager) UpdateTraefik(ctx context.Context, verify func(context.Context
 	if !newerVersion(traefikVersion, old.Version) {
 		return ErrTraefikCurrent
 	}
-	config, hostConfig, networkConfig := traefikContainerConfig(old.PortBindings)
-	for _, arg := range old.Cmd {
-		if !slices.Contains(config.Cmd, arg) {
-			// Someone set this Traefik up differently. Don't undo their work.
-			return fmt.Errorf("traefik has a custom option (%s), update it by hand", arg)
-		}
+	custom, err := m.traefikCustomization(ctx, old)
+	if err != nil {
+		return err
 	}
+	if custom != "" {
+		// Someone set this Traefik up differently. Don't undo their work.
+		return fmt.Errorf("traefik has a custom %s, update it by hand", custom)
+	}
+	config, hostConfig, networkConfig := traefikContainerConfig(old.PortBindings)
 
 	// Everything slow or likely to fail happens while the old one still serves.
 	if err := m.pullOrUseLocal(ctx, traefikImage); err != nil {
@@ -73,7 +80,7 @@ func (m *Manager) UpdateTraefik(ctx context.Context, verify func(context.Context
 	discard := func() {
 		cleanupCtx, cancel := swapContext(ctx)
 		defer cancel()
-		if err := m.forceRemoveContainer(cleanupCtx, next.ID); err != nil {
+		if err := m.removeUntilGone(cleanupCtx, next.ID); err != nil {
 			log.Printf("Warning: could not remove %s: %v", traefikNextName, err)
 		}
 	}
@@ -88,11 +95,16 @@ func (m *Manager) UpdateTraefik(ctx context.Context, verify func(context.Context
 		discard()
 		return fmt.Errorf("backing up certificates: %w", err)
 	}
+	if err := prepare(ctx); err != nil {
+		discard()
+		return err
+	}
 
 	log.Printf("Updating Traefik %s to %s", old.Version, traefikVersion)
 	// From here on the host must end up with a working proxy, whatever
 	// happens to the command that asked for the update.
-	swapCtx := context.WithoutCancel(ctx)
+	swapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), traefikUpdateTimeout)
+	defer cancel()
 	drain := traefikDrainSeconds
 	started := time.Now()
 	_, err = m.cli.ContainerStop(swapCtx, old.ContainerID, client.ContainerStopOptions{Timeout: &drain})
@@ -110,7 +122,7 @@ func (m *Manager) UpdateTraefik(ctx context.Context, verify func(context.Context
 		return fmt.Errorf("went back to Traefik %s: %w", old.Version, err)
 	}
 
-	if err := m.forceRemoveContainer(swapCtx, old.ContainerID); err != nil {
+	if err := m.removeUntilGone(swapCtx, old.ContainerID); err != nil {
 		// recoverTraefikUpdate would take this for an interrupted update.
 		if restoreErr := m.restoreTraefik(swapCtx, next.ID, old.ContainerID, nil); restoreErr != nil {
 			return fmt.Errorf("removing the old traefik: %w; starting it again also failed: %w", err, restoreErr)
@@ -123,6 +135,40 @@ func (m *Manager) UpdateTraefik(ctx context.Context, verify func(context.Context
 	}
 	log.Printf("Traefik updated to %s", traefikVersion)
 	return nil
+}
+
+// traefikCustomization names the first setting that traefikContainerConfig would
+// not recreate, or returns "" if there is none.
+func (m *Manager) traefikCustomization(ctx context.Context, s *TraefikStatus) (string, error) {
+	ours, _, _ := traefikContainerConfig(nil)
+	for _, arg := range s.cmd {
+		if !slices.Contains(ours.Cmd, arg) {
+			return "option " + arg, nil
+		}
+	}
+	image, err := m.cli.ImageInspect(ctx, s.ImageID)
+	if err != nil {
+		return "", fmt.Errorf("inspecting traefik's image: %w", err)
+	}
+	expected := ours.Env
+	if image.Config != nil {
+		expected = append(expected, image.Config.Env...)
+	}
+	for _, env := range s.env {
+		if !slices.Contains(expected, env) {
+			name, _, _ := strings.Cut(env, "=") // the value may be a password
+			return "environment variable " + name, nil
+		}
+	}
+	for _, mp := range s.mounts {
+		switch {
+		case mp.Destination == "/var/run/docker.sock":
+		case mp.Destination == traefikACMEMount && mp.Type == mount.TypeVolume && mp.Name == traefikACMEVolume:
+		default:
+			return "mount at " + mp.Destination, nil
+		}
+	}
+	return "", nil
 }
 
 // recoverTraefikUpdate cleans up after an update that the agent or the host
@@ -154,14 +200,12 @@ func (m *Manager) recoverTraefikUpdate(ctx context.Context) error {
 }
 
 // restoreTraefik removes the new container and starts the old one, putting
-// back certificates if there are any.
+// back certificates if there are any. It has its own time limit, so that it
+// still works after the update ran out of time.
 func (m *Manager) restoreTraefik(ctx context.Context, next, old string, certificates []byte) error {
-	ctx, cancel := context.WithTimeout(ctx, restoreTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
 	defer cancel()
-	if err := m.forceRemoveContainer(ctx, next); err != nil {
-		// It may hold the ports, but still try to start the old one.
-		log.Printf("Warning: could not remove the new Traefik: %v", err)
-	}
+	removeErr := m.removeUntilGone(ctx, next)
 	if len(certificates) > 0 {
 		if err := m.CopyToContainer(ctx, old, traefikACMEMount, bytes.NewReader(certificates)); err != nil {
 			log.Printf("Warning: could not put back the certificates: %v", err)
@@ -170,7 +214,34 @@ func (m *Manager) restoreTraefik(ctx context.Context, next, old string, certific
 	for {
 		err := m.StartContainer(ctx, old)
 		if err == nil {
+			if removeErr != nil {
+				log.Printf("Warning: could not remove the new Traefik: %v", removeErr)
+			}
 			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Second):
+		}
+		if removeErr != nil {
+			// It may still hold the ports.
+			removeErr = m.removeUntilGone(ctx, next)
+		}
+	}
+}
+
+// removeUntilGone removes a container, trying again if Docker fails. A
+// container that is already gone counts as removed: an earlier try may have
+// worked without Docker getting to say so.
+func (m *Manager) removeUntilGone(ctx context.Context, id string) error {
+	for attempt := 1; ; attempt++ {
+		err := m.forceRemoveContainer(ctx, id)
+		if err == nil || errdefs.IsNotFound(err) {
+			return nil
+		}
+		if attempt == removeAttempts {
+			return err
 		}
 		select {
 		case <-ctx.Done():

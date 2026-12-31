@@ -43,13 +43,15 @@ type TraefikStatus struct {
 	ContainerID      string
 	ImageID          string
 	Version          string // empty if the image does not say
-	Cmd              []string
 	Running          bool
 	HasACMEChallenge bool
 	HasACMEStorage   bool
 	HasACMEMount     bool
 	Networks         []string
 	PortBindings     network.PortMap
+
+	cmd, env []string
+	mounts   []container.MountPoint
 }
 
 // HasACMEConfig reports whether clank-traefik is running with both Let's Encrypt
@@ -162,7 +164,7 @@ func (m *Manager) InspectTraefikConfig(ctx context.Context) (*TraefikStatus, err
 	}
 	if inspect.Config != nil {
 		status.Version = strings.TrimPrefix(inspect.Config.Labels[traefikVersionLabel], "v")
-		status.Cmd = inspect.Config.Cmd
+		status.cmd, status.env = inspect.Config.Cmd, inspect.Config.Env
 		for _, arg := range inspect.Config.Cmd {
 			if arg == traefikACMEChallenge {
 				status.HasACMEChallenge = true
@@ -181,6 +183,7 @@ func (m *Manager) InspectTraefikConfig(ctx context.Context) (*TraefikStatus, err
 	if inspect.HostConfig != nil {
 		status.PortBindings = inspect.HostConfig.PortBindings
 	}
+	status.mounts = inspect.Mounts
 	if inspect.NetworkSettings != nil {
 		for netName := range inspect.NetworkSettings.Networks {
 			status.Networks = append(status.Networks, netName)

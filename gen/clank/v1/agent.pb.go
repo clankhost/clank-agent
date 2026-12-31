@@ -464,8 +464,10 @@ type SystemInfo struct {
 	ProxyLatestVersion string `protobuf:"bytes,14,opt,name=proxy_latest_version,json=proxyLatestVersion,proto3" json:"proxy_latest_version,omitempty"`
 	// Why the last Traefik update since the agent started was undone, if it was.
 	ProxyUpdateError string `protobuf:"bytes,15,opt,name=proxy_update_error,json=proxyUpdateError,proto3" json:"proxy_update_error,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The UPDATE_PROXY command that proxy_update_error is about.
+	ProxyUpdateCommandId string `protobuf:"bytes,16,opt,name=proxy_update_command_id,json=proxyUpdateCommandId,proto3" json:"proxy_update_command_id,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *SystemInfo) Reset() {
@@ -599,6 +601,13 @@ func (x *SystemInfo) GetProxyLatestVersion() string {
 func (x *SystemInfo) GetProxyUpdateError() string {
 	if x != nil {
 		return x.ProxyUpdateError
+	}
+	return ""
+}
+
+func (x *SystemInfo) GetProxyUpdateCommandId() string {
+	if x != nil {
+		return x.ProxyUpdateCommandId
 	}
 	return ""
 }
@@ -3944,7 +3953,7 @@ const file_clank_v1_agent_proto_rawDesc = "" +
 	"\rrenewal_token\x18\v \x01(\tR\frenewalToken\x126\n" +
 	"\x17credential_expires_unix\x18\f \x01(\x03R\x15credentialExpiresUnix\x12'\n" +
 	"\x0fauth_generation\x18\r \x01(\x03R\x0eauthGeneration\x12)\n" +
-	"\x10renewal_endpoint\x18\x0e \x01(\tR\x0frenewalEndpoint\"\xa4\x04\n" +
+	"\x10renewal_endpoint\x18\x0e \x01(\tR\x0frenewalEndpoint\"\xdb\x04\n" +
 	"\n" +
 	"SystemInfo\x12\x1a\n" +
 	"\bhostname\x18\x01 \x01(\tR\bhostname\x12\x0e\n" +
@@ -3962,7 +3971,8 @@ const file_clank_v1_agent_proto_rawDesc = "" +
 	"\fcapabilities\x18\f \x03(\tR\fcapabilities\x12#\n" +
 	"\rproxy_version\x18\r \x01(\tR\fproxyVersion\x120\n" +
 	"\x14proxy_latest_version\x18\x0e \x01(\tR\x12proxyLatestVersion\x12,\n" +
-	"\x12proxy_update_error\x18\x0f \x01(\tR\x10proxyUpdateError\"\xdf\x05\n" +
+	"\x12proxy_update_error\x18\x0f \x01(\tR\x10proxyUpdateError\x125\n" +
+	"\x17proxy_update_command_id\x18\x10 \x01(\tR\x14proxyUpdateCommandId\"\xdf\x05\n" +
 	"\fAgentMessage\x123\n" +
 	"\theartbeat\x18\x01 \x01(\v2\x13.clank.v1.HeartbeatH\x00R\theartbeat\x12C\n" +
 	"\x0fdeploy_progress\x18\x02 \x01(\v2\x18.clank.v1.DeployProgressH\x00R\x0edeployProgress\x12@\n" +
