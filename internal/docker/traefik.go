@@ -341,9 +341,6 @@ const (
 // that adds one unreachable route for a few seconds. Unlike restarting Traefik,
 // it doesn't interrupt any site.
 func (m *Manager) NudgeTraefik(ctx context.Context) error {
-	ctx, cancel := swapContext(ctx)
-	defer cancel()
-
 	// Left over only if Docker stopped before it could remove it.
 	if id, _, err := m.FindContainerByName(ctx, traefikNudgeName); err != nil {
 		return fmt.Errorf("checking for an earlier nudge: %w", err)
@@ -368,7 +365,7 @@ func (m *Manager) NudgeTraefik(ctx context.Context) error {
 		return fmt.Errorf("creating nudge container: %w", err)
 	}
 	if err := m.StartContainer(ctx, resp.ID); err != nil {
-		_ = m.forceRemoveContainer(ctx, resp.ID)
+		_ = m.forceRemoveContainer(context.WithoutCancel(ctx), resp.ID)
 		return fmt.Errorf("starting nudge container: %w", err)
 	}
 	return nil

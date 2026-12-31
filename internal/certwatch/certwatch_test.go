@@ -3,6 +3,7 @@ package certwatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -15,15 +16,17 @@ import (
 type fakeDocker struct {
 	containers []docker.ContainerInfo
 	nudges     int
+	err        error
 }
 
 func (f *fakeDocker) ListManagedContainers(context.Context) ([]docker.ContainerInfo, error) {
 	return f.containers, nil
 }
-func (f *fakeDocker) NudgeTraefik(context.Context) error { f.nudges++; return nil }
+func (f *fakeDocker) NudgeTraefik(context.Context) error { f.nudges++; return f.err }
 
 func app(state, host string) docker.ContainerInfo {
 	return docker.ContainerInfo{State: state, Labels: map[string]string{
+		"traefik.enable": "true",
 		"traefik.http.routers.app-ep0-secure.rule":             "Host(`" + host + "`)",
 		"traefik.http.routers.app-ep0-secure.tls.certresolver": "letsencrypt",
 		"traefik.http.routers.app-ep0-http.rule":               "Host(`" + host + "`)",
@@ -55,7 +58,7 @@ func newWorld() *world {
 	return w
 }
 
-// run checks every ten seconds for d and returns how many nudges that caused.
+// run checks at the usual interval for d and returns how many nudges that caused.
 func (w *world) run(d time.Duration) int {
 	before := w.docker.nudges
 	for end := w.clock.Add(d); w.clock.Before(end); w.clock = w.clock.Add(checkInterval) {
@@ -65,10 +68,14 @@ func (w *world) run(d time.Duration) int {
 }
 
 func TestCertHosts(t *testing.T) {
+	disabled := app("running", "disabled.example.com")
+	disabled.Labels["traefik.enable"] = "false"
+	neutralized := app("running", "http-only.example.com")
+	neutralized.Labels["traefik.http.routers.app-ep0-secure.tls.certresolver"] = ""
 	got := certHosts([]docker.ContainerInfo{
 		app("running", "B.example.com"), app("running", "a.example.com"),
 		app("running", "a.example.com"), app("exited", "gone.example.com"),
-		{State: "running"},
+		disabled, neutralized, {State: "running"},
 	})
 	if want := []string{"a.example.com", "b.example.com"}; !slices.Equal(got, want) {
 		t.Fatalf("certHosts = %v, want %v", got, want)
@@ -77,7 +84,7 @@ func TestCertHosts(t *testing.T) {
 
 func TestRetriesMissingCertificateAndSlowsDown(t *testing.T) {
 	w := newWorld()
-	if n := w.run(20 * time.Second); n != 0 {
+	if n := w.run(retryDelays[0]); n != 0 {
 		t.Fatalf("retried %d times before Traefik's own request could finish", n)
 	}
 	if n := w.run(10 * time.Second); n != 1 {
@@ -107,8 +114,8 @@ func TestDNSChangeStartsOver(t *testing.T) {
 	}
 	w.run(24 * time.Hour)
 	w.addrs = []string{"5.6.7.8"}
-	if n := w.run(40 * time.Second); n != 1 {
-		t.Fatalf("nudges after DNS changed = %d, want 1", n)
+	if n := w.run(lookupInterval + 30*time.Second); n < 1 || n > 2 {
+		t.Fatalf("nudges after DNS changed = %d, want 1 or 2", n)
 	}
 }
 
@@ -122,8 +129,51 @@ func TestRotatingOrFlakyDNSDoesNotKeepRetrying(t *testing.T) {
 		}
 		return []string{[]string{"1.1.1.1", "2.2.2.2"}[i%2]}, nil
 	}
-	if n := w.run(time.Hour); n > 4 {
-		t.Fatalf("nudges in an hour = %d, want at most 4", n)
+	if n := w.run(24 * time.Hour); n > 9 {
+		t.Fatalf("nudges in a day = %d, want at most 9", n)
+	}
+}
+
+// One nudge retries every missing certificate, so many broken hosts added one
+// after the other must not add up to more than Let's Encrypt allows.
+func TestManyBrokenHostsStayWithinLimits(t *testing.T) {
+	w := newWorld()
+	for i := range 40 {
+		w.docker.containers = append(w.docker.containers, app("running", fmt.Sprintf("h%d.example.com", i)))
+		w.run(time.Minute)
+	}
+	type sent struct {
+		at time.Time
+		n  int
+	}
+	var all []sent
+	for range int(24 * time.Hour / checkInterval) {
+		if w.run(checkInterval) > 0 {
+			all = append(all, sent{w.clock, len(w.hosts)})
+		}
+	}
+	for i, first := range all {
+		total := 0
+		for _, s := range all[i:] {
+			if s.at.Sub(first.at) < 3*time.Hour {
+				total += s.n
+			}
+		}
+		if total > 150 {
+			t.Fatalf("%d requests in three hours, Let's Encrypt allows 300", total)
+		}
+	}
+	if len(all) == 0 {
+		t.Fatal("stopped retrying altogether")
+	}
+}
+
+func TestFailedNudgeDoesNotUseUpARetry(t *testing.T) {
+	w := newWorld()
+	w.docker.err = errors.New("docker is busy")
+	w.run(10 * time.Minute)
+	if st := w.hosts["a.example.com"]; st.retries != 0 || w.docker.nudges < 5 {
+		t.Fatalf("retries = %d after %d failed nudges, want 0 after several", st.retries, w.docker.nudges)
 	}
 }
 
