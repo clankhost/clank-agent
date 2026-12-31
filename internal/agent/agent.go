@@ -13,6 +13,7 @@ import (
 
 	"github.com/clankhost/clank-agent/internal/build"
 	"github.com/clankhost/clank-agent/internal/certs"
+	"github.com/clankhost/clank-agent/internal/certwatch"
 	"github.com/clankhost/clank-agent/internal/deploy"
 	"github.com/clankhost/clank-agent/internal/docker"
 	"github.com/clankhost/clank-agent/internal/grpcclient"
@@ -162,6 +163,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Start periodic network and BuildKit cache pruning
 	go a.runNetworkPruner(ctx)
 	go a.runBuildCachePruner(ctx)
+
+	// Retry HTTPS certificates that Traefik failed to get
+	go certwatch.New(a.dockerMgr).Run(ctx)
 
 	wait := reconnectBaseWait
 	quiet := false // first connection always logs

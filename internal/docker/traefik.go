@@ -327,3 +327,60 @@ func (m *Manager) HasACME(ctx context.Context) (bool, error) {
 	}
 	return status.HasACMEConfig(), nil
 }
+
+const (
+	traefikNudgeName    = "clank-traefik-nudge"
+	traefikNudgeSeconds = "5" // longer than Traefik's two-second batching of changes
+)
+
+// NudgeTraefik makes Traefik ask again for the certificates it is missing.
+// Traefik only does that when its routes change, so this runs a tiny container
+// that adds one unreachable route for a few seconds. Unlike restarting Traefik,
+// it doesn't interrupt any site.
+func (m *Manager) NudgeTraefik(ctx context.Context) error {
+	ctx, cancel := swapContext(ctx)
+	defer cancel()
+
+	// Left over only if Docker stopped before it could remove it.
+	if id, _, err := m.FindContainerByName(ctx, traefikNudgeName); err != nil {
+		return fmt.Errorf("checking for an earlier nudge: %w", err)
+	} else if id != "" {
+		if err := m.forceRemoveContainer(ctx, id); err != nil {
+			return fmt.Errorf("removing an earlier nudge: %w", err)
+		}
+	}
+
+	config, hostConfig, networkConfig := traefikNudgeConfig()
+	resp, err := m.createContainer(ctx, config, hostConfig, networkConfig, traefikNudgeName)
+	if err != nil {
+		return fmt.Errorf("creating nudge container: %w", err)
+	}
+	if err := m.StartContainer(ctx, resp.ID); err != nil {
+		_ = m.forceRemoveContainer(ctx, resp.ID)
+		return fmt.Errorf("starting nudge container: %w", err)
+	}
+	return nil
+}
+
+func traefikNudgeConfig() (*container.Config, *container.HostConfig, *network.NetworkingConfig) {
+	router := "traefik.http.routers." + traefikNudgeName
+	return &container.Config{
+			Image:      traefikImage, // always present: it is what Traefik runs from
+			Entrypoint: []string{"sleep"},
+			Cmd:        []string{traefikNudgeSeconds},
+			User:       "65534:65534",
+			Labels: map[string]string{
+				"traefik.enable":        "true",
+				router + ".rule":        "Host(`" + traefikNudgeName + ".invalid`)",
+				router + ".entrypoints": "web",
+				"traefik.http.services." + traefikNudgeName + ".loadbalancer.server.port": "80",
+			},
+		}, &container.HostConfig{
+			AutoRemove:     true,
+			ReadonlyRootfs: true,
+			CapDrop:        []string{"ALL"},
+			SecurityOpt:    []string{"no-new-privileges"},
+		}, &network.NetworkingConfig{
+			EndpointsConfig: map[string]*network.EndpointSettings{servicesNetwork: {}},
+		}
+}
