@@ -187,6 +187,18 @@ func TestDoesNothingWhileTraefikIsDown(t *testing.T) {
 	}
 }
 
+func TestRetryForOneHostDoesNotDelayANewOne(t *testing.T) {
+	w := newWorld()
+	w.run(retryDelays[0]) // the first host is due on the next check
+	w.docker.containers = append(w.docker.containers, app("running", "new.example.com"))
+	if n := w.run(checkInterval); n != 1 {
+		t.Fatalf("nudges = %d, want 1 for the first host", n)
+	}
+	if n := w.run(retryDelays[0]); n != 1 {
+		t.Fatalf("nudges = %d, want 1 for the new host after its own first wait", n)
+	}
+}
+
 func TestCleansUpOnceNothingIsMissing(t *testing.T) {
 	w := newWorld()
 	w.run(time.Minute)

@@ -175,6 +175,9 @@ func (w *Watcher) check(ctx context.Context) {
 	w.nudges = append(w.nudges, nudge{at: now, requests: len(missing)})
 	for _, host := range missing {
 		st := w.hosts[host]
+		if now.Sub(st.started) < retryDelays[0] {
+			continue // its first request may still be running, and that one stands
+		}
 		st.retries = min(st.retries+1, len(retryDelays)-1)
 		st.next = now.Add(retryDelays[st.retries])
 	}
