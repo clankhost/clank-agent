@@ -15,12 +15,16 @@ import (
 
 const (
 	traefikContainerName = "clank-traefik"
-	traefikImage         = "traefik:v3.7" // 3.7.23+ also waits out Let's Encrypt's brief "certificate not found" answers
+	traefikImage         = "traefik:v3.7"
 	servicesNetwork      = "clank-services"
 	traefikACMEVolume    = "clank-acme"
 	traefikACMEMount     = "/acme"
 	traefikACMEChallenge = "--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web"
-	traefikACMEStorage   = "--certificatesresolvers.letsencrypt.acme.storage=/acme/acme.json"
+	// Let's Encrypt often answers "404 certificate not found" for a certificate
+	// it issued a moment ago. Traefik (3.7.23 or later) only waits for it with
+	// this set; otherwise it gives up and the certificate is lost.
+	traefikACMEWaitEnv = "LEGO_EXPERIMENTAL_NOT_FOUND_RETRY=true"
+	traefikACMEStorage = "--certificatesresolvers.letsencrypt.acme.storage=/acme/acme.json"
 )
 
 var (
@@ -80,6 +84,7 @@ func traefikContainerConfig(ports network.PortMap) (*container.Config, *containe
 			traefikACMEChallenge,
 			traefikACMEStorage,
 		},
+		Env: []string{traefikACMEWaitEnv},
 		Labels: map[string]string{
 			"clank.traefik":      "true",
 			"clank.traefik.acme": "true",
@@ -332,23 +337,16 @@ func (m *Manager) HasACME(ctx context.Context) (bool, error) {
 	return status.HasACMEConfig(), nil
 }
 
-const (
-	traefikNudgeName    = "clank-traefik-nudge"
-	traefikNudgeSeconds = "5" // longer than Traefik's two-second batching of changes
-)
+const traefikNudgeName = "clank-traefik-nudge"
 
 // NudgeTraefik makes Traefik ask again for the certificates it is missing.
-// Traefik only does that when its routes change, so this runs a tiny container
-// that adds one unreachable route for a few seconds. Unlike restarting Traefik,
-// it doesn't interrupt any site.
+// Traefik only does that when its routes change, so this adds one unreachable
+// route by starting a tiny container, or removes it again if it's there. That
+// is one change, and so one request for each certificate, per call. Unlike
+// restarting Traefik, it doesn't interrupt any site.
 func (m *Manager) NudgeTraefik(ctx context.Context) error {
-	// Left over only if Docker stopped before it could remove it.
-	if id, _, err := m.FindContainerByName(ctx, traefikNudgeName); err != nil {
-		return fmt.Errorf("checking for an earlier nudge: %w", err)
-	} else if id != "" {
-		if err := m.forceRemoveContainer(ctx, id); err != nil {
-			return fmt.Errorf("removing an earlier nudge: %w", err)
-		}
+	if removed, err := m.removeTraefikNudge(ctx); removed || err != nil {
+		return err
 	}
 
 	// Traefik's own image is on this host for sure, whatever version it is.
@@ -374,12 +372,33 @@ func (m *Manager) NudgeTraefik(ctx context.Context) error {
 	return nil
 }
 
+// EndTraefikNudge removes what NudgeTraefik may have left running. Only call it
+// when no certificate is missing, because it changes Traefik's routes too.
+func (m *Manager) EndTraefikNudge(ctx context.Context) error {
+	_, err := m.removeTraefikNudge(ctx)
+	return err
+}
+
+func (m *Manager) removeTraefikNudge(ctx context.Context) (bool, error) {
+	id, _, err := m.FindContainerByName(ctx, traefikNudgeName)
+	if err != nil {
+		return false, fmt.Errorf("checking for the nudge container: %w", err)
+	}
+	if id == "" {
+		return false, nil
+	}
+	if err := m.forceRemoveContainer(ctx, id); err != nil {
+		return false, fmt.Errorf("removing the nudge container: %w", err)
+	}
+	return true, nil
+}
+
 func traefikNudgeConfig(image string) (*container.Config, *container.HostConfig, *network.NetworkingConfig) {
 	router := "traefik.http.routers." + traefikNudgeName
 	return &container.Config{
 			Image:      image,
 			Entrypoint: []string{"sleep"},
-			Cmd:        []string{traefikNudgeSeconds},
+			Cmd:        []string{"infinity"},
 			User:       "65534:65534",
 			Labels: map[string]string{
 				"traefik.enable":        "true",

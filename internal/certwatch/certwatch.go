@@ -65,6 +65,7 @@ var hostRuleRe = regexp.MustCompile("Host\\(`([^`]+)`\\)")
 type Docker interface {
 	ListManagedContainers(ctx context.Context) ([]docker.ContainerInfo, error)
 	NudgeTraefik(ctx context.Context) error
+	EndTraefikNudge(ctx context.Context) error
 }
 
 type hostState struct {
@@ -89,6 +90,7 @@ type Watcher struct {
 	hasCert func(ctx context.Context, host string) (ok, known bool)
 	hosts   map[string]*hostState
 	nudges  []nudge // within requestWindow
+	nudged  bool    // a nudge may have left something to clean up
 }
 
 func New(d Docker) *Watcher {
@@ -98,6 +100,7 @@ func New(d Docker) *Watcher {
 		lookup:  net.DefaultResolver.LookupHost,
 		hasCert: servedCertCovers,
 		hosts:   map[string]*hostState{},
+		nudged:  true, // maybe by the agent before this one
 	}
 }
 
@@ -139,6 +142,10 @@ func (w *Watcher) check(ctx context.Context) {
 			missing = append(missing, host)
 		}
 	}
+	if len(missing) == 0 {
+		w.endNudge(ctx)
+		return
+	}
 	w.checkDNS(ctx, missing)
 
 	now := w.now()
@@ -154,6 +161,7 @@ func (w *Watcher) check(ctx context.Context) {
 	}
 
 	log.Printf("[certs] No HTTPS certificate yet for %s, asking Traefik to try again", summary(due))
+	w.nudged = true
 	nudgeCtx, cancel := context.WithTimeout(ctx, nudgeTimeout)
 	defer cancel()
 	if err := w.docker.NudgeTraefik(nudgeCtx); err != nil {
@@ -170,6 +178,19 @@ func (w *Watcher) check(ctx context.Context) {
 		st.retries = min(st.retries+1, len(retryDelays)-1)
 		st.next = now.Add(retryDelays[st.retries])
 	}
+}
+
+func (w *Watcher) endNudge(ctx context.Context) {
+	if !w.nudged {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, nudgeTimeout)
+	defer cancel()
+	if err := w.docker.EndTraefikNudge(ctx); err != nil {
+		log.Printf("[certs] Could not clean up after a retry: %v", err)
+		return
+	}
+	w.nudged = false
 }
 
 // checkCert updates whether host has its certificate. It returns false when

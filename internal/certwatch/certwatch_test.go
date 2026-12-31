@@ -16,13 +16,15 @@ import (
 type fakeDocker struct {
 	containers []docker.ContainerInfo
 	nudges     int
+	ended      int
 	err        error
 }
 
 func (f *fakeDocker) ListManagedContainers(context.Context) ([]docker.ContainerInfo, error) {
 	return f.containers, nil
 }
-func (f *fakeDocker) NudgeTraefik(context.Context) error { f.nudges++; return f.err }
+func (f *fakeDocker) NudgeTraefik(context.Context) error    { f.nudges++; return f.err }
+func (f *fakeDocker) EndTraefikNudge(context.Context) error { f.ended++; return nil }
 
 func app(state, host string) docker.ContainerInfo {
 	return docker.ContainerInfo{State: state, Labels: map[string]string{
@@ -182,6 +184,19 @@ func TestDoesNothingWhileTraefikIsDown(t *testing.T) {
 	w.up = false
 	if n := w.run(time.Hour); n != 0 {
 		t.Fatalf("nudged %d times with Traefik down", n)
+	}
+}
+
+func TestCleansUpOnceNothingIsMissing(t *testing.T) {
+	w := newWorld()
+	w.run(time.Minute)
+	if w.docker.nudges == 0 || w.docker.ended != 0 {
+		t.Fatalf("nudges = %d, ended = %d while a certificate is missing", w.docker.nudges, w.docker.ended)
+	}
+	w.cert = true
+	w.run(time.Hour)
+	if w.docker.ended != 1 {
+		t.Fatalf("ended = %d after the certificate arrived, want 1", w.docker.ended)
 	}
 }
 

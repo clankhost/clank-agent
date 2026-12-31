@@ -19,6 +19,9 @@ func TestTraefikContainerConfig_IncludesACMEAndMount(t *testing.T) {
 	if !slices.Contains(cfg.Cmd, traefikACMEStorage) {
 		t.Fatalf("expected Cmd to contain %q, got %v", traefikACMEStorage, cfg.Cmd)
 	}
+	if !slices.Contains(cfg.Env, traefikACMEWaitEnv) {
+		t.Fatalf("expected Env to contain %q, got %v", traefikACMEWaitEnv, cfg.Env)
+	}
 	if cfg.Labels["clank.traefik"] != "true" || cfg.Labels["clank.traefik.acme"] != "true" || cfg.Labels["clank.managed"] != "true" {
 		t.Fatalf("unexpected traefik labels: %+v", cfg.Labels)
 	}
@@ -322,14 +325,17 @@ func TestNudgeTraefik_UsesTheImageTraefikRuns(t *testing.T) {
 		Image  string
 		Labels map[string]string
 	}
-	started := false
-	running := true
+	started, running, exists, removed := false, true, false, false
 	mgr := newTestDockerManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/containers/json"):
 			if strings.Contains(r.URL.RawQuery, traefikNudgeName) {
-				_, _ = w.Write([]byte(`[]`))
+				if exists {
+					_, _ = w.Write([]byte(`[{"Id":"nudge-id","Names":["/clank-traefik-nudge"]}]`))
+				} else {
+					_, _ = w.Write([]byte(`[]`))
+				}
 				return
 			}
 			_, _ = w.Write([]byte(`[{"Id":"traefik-id-123456","Names":["/clank-traefik"]}]`))
@@ -343,6 +349,9 @@ func TestNudgeTraefik_UsesTheImageTraefikRuns(t *testing.T) {
 			_, _ = w.Write([]byte(`{"Id":"nudge-id"}`))
 		case strings.HasSuffix(r.URL.Path, "/nudge-id/start"):
 			started = true
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/containers/nudge-id"):
+			removed = true
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -360,7 +369,13 @@ func TestNudgeTraefik_UsesTheImageTraefikRuns(t *testing.T) {
 		t.Fatalf("labels = %v, want a Traefik route that Clank doesn't count as a service", created.Labels)
 	}
 
-	running, started = false, false
+	// Starting and stopping would each make Traefik ask, so one call does one.
+	started, exists = false, true
+	if err := mgr.NudgeTraefik(context.Background()); err != nil || !removed || started {
+		t.Fatalf("second nudge: err = %v, removed = %v, started = %v, want only a removal", err, removed, started)
+	}
+
+	running, started, exists = false, false, false
 	if err := mgr.NudgeTraefik(context.Background()); err == nil || started {
 		t.Fatalf("err = %v, started = %v with Traefik stopped, want an error and no container", err, started)
 	}
