@@ -314,3 +314,54 @@ func TestFindTraefikContainer_NameFirstThenLabelFallback(t *testing.T) {
 		t.Fatalf("expected fallback label query, got %v", queries)
 	}
 }
+
+// Servers set up earlier still run an older Traefik, and the tag this agent
+// would install may not be on them.
+func TestNudgeTraefik_UsesTheImageTraefikRuns(t *testing.T) {
+	var created struct {
+		Image  string
+		Labels map[string]string
+	}
+	started := false
+	running := true
+	mgr := newTestDockerManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			if strings.Contains(r.URL.RawQuery, traefikNudgeName) {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"Id":"traefik-id-123456","Names":["/clank-traefik"]}]`))
+		case strings.HasSuffix(r.URL.Path, "/traefik-id-123456/json"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": "traefik-id-123456", "Image": "sha256:older", "State": map[string]any{"Running": running},
+			})
+		case strings.HasSuffix(r.URL.Path, "/containers/create"):
+			_ = json.NewDecoder(r.Body).Decode(&created)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"nudge-id"}`))
+		case strings.HasSuffix(r.URL.Path, "/nudge-id/start"):
+			started = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+
+	if err := mgr.NudgeTraefik(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if created.Image != "sha256:older" || !started {
+		t.Fatalf("image = %q, started = %v, want the running Traefik's image, started", created.Image, started)
+	}
+	if created.Labels["traefik.enable"] != "true" || created.Labels["clank.managed"] != "" {
+		t.Fatalf("labels = %v, want a Traefik route that Clank doesn't count as a service", created.Labels)
+	}
+
+	running, started = false, false
+	if err := mgr.NudgeTraefik(context.Background()); err == nil || started {
+		t.Fatalf("err = %v, started = %v with Traefik stopped, want an error and no container", err, started)
+	}
+}

@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/netip"
@@ -13,7 +14,7 @@ import (
 
 const (
 	traefikContainerName = "clank-traefik"
-	traefikImage         = "traefik:v3.6"
+	traefikImage         = "traefik:v3.7" // 3.7.23+ also waits out Let's Encrypt's brief "certificate not found" answers
 	servicesNetwork      = "clank-services"
 	traefikACMEVolume    = "clank-acme"
 	traefikACMEMount     = "/acme"
@@ -29,6 +30,7 @@ var (
 // TraefikStatus describes the observed runtime configuration of clank-traefik.
 type TraefikStatus struct {
 	ContainerID      string
+	ImageID          string
 	Running          bool
 	HasACMEChallenge bool
 	HasACMEStorage   bool
@@ -141,6 +143,7 @@ func (m *Manager) InspectTraefikConfig(ctx context.Context) (*TraefikStatus, err
 
 	status := &TraefikStatus{
 		ContainerID: inspect.ID,
+		ImageID:     inspect.Image,
 		Running:     inspect.State != nil && inspect.State.Running,
 	}
 	if inspect.Config != nil {
@@ -350,7 +353,16 @@ func (m *Manager) NudgeTraefik(ctx context.Context) error {
 		}
 	}
 
-	config, hostConfig, networkConfig := traefikNudgeConfig()
+	// Traefik's own image is on this host for sure, whatever version it is.
+	traefik, err := m.InspectTraefikConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if !traefik.Running {
+		return errors.New("traefik is not running")
+	}
+
+	config, hostConfig, networkConfig := traefikNudgeConfig(traefik.ImageID)
 	resp, err := m.createContainer(ctx, config, hostConfig, networkConfig, traefikNudgeName)
 	if err != nil {
 		return fmt.Errorf("creating nudge container: %w", err)
@@ -362,10 +374,10 @@ func (m *Manager) NudgeTraefik(ctx context.Context) error {
 	return nil
 }
 
-func traefikNudgeConfig() (*container.Config, *container.HostConfig, *network.NetworkingConfig) {
+func traefikNudgeConfig(image string) (*container.Config, *container.HostConfig, *network.NetworkingConfig) {
 	router := "traefik.http.routers." + traefikNudgeName
 	return &container.Config{
-			Image:      traefikImage, // always present: it is what Traefik runs from
+			Image:      image,
 			Entrypoint: []string{"sleep"},
 			Cmd:        []string{traefikNudgeSeconds},
 			User:       "65534:65534",
