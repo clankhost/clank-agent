@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
@@ -16,7 +17,11 @@ import (
 
 const (
 	traefikContainerName = "clank-traefik"
-	traefikImage         = "traefik:v3.7"
+	// Traefik is only updated to a version tested with this agent. The digest is
+	// the multi-platform index: docker buildx imagetools inspect traefik:v<version>
+	traefikVersion       = "3.7.23"
+	traefikImage         = "traefik:v" + traefikVersion + "@sha256:b6dce0b5902ca369f049d44a97f4932856472682764e2572f760694a9e61c968"
+	traefikVersionLabel  = "org.opencontainers.image.version"
 	servicesNetwork      = "clank-services"
 	traefikACMEVolume    = "clank-acme"
 	traefikACMEMount     = "/acme"
@@ -37,6 +42,8 @@ var (
 type TraefikStatus struct {
 	ContainerID      string
 	ImageID          string
+	Version          string // empty if the image does not say
+	Cmd              []string
 	Running          bool
 	HasACMEChallenge bool
 	HasACMEStorage   bool
@@ -154,6 +161,8 @@ func (m *Manager) InspectTraefikConfig(ctx context.Context) (*TraefikStatus, err
 		Running:     inspect.State != nil && inspect.State.Running,
 	}
 	if inspect.Config != nil {
+		status.Version = strings.TrimPrefix(inspect.Config.Labels[traefikVersionLabel], "v")
+		status.Cmd = inspect.Config.Cmd
 		for _, arg := range inspect.Config.Cmd {
 			if arg == traefikACMEChallenge {
 				status.HasACMEChallenge = true
@@ -201,6 +210,10 @@ func (m *Manager) EnsureTraefik(ctx context.Context, bindIPs []string) error {
 func (m *Manager) ReconfigureTraefikACME(ctx context.Context, bindIPs []string) error {
 	m.traefikMu.Lock()
 	defer m.traefikMu.Unlock()
+
+	if err := m.recoverTraefikUpdate(ctx); err != nil {
+		return fmt.Errorf("recovering from an interrupted traefik update: %w", err)
+	}
 
 	// Checked under the lock: a concurrent caller may have just fixed it.
 	status, err := m.InspectTraefikConfig(ctx)

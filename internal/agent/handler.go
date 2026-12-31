@@ -21,6 +21,7 @@ import (
 	"github.com/clankhost/clank-agent/internal/endpoint"
 	"github.com/clankhost/clank-agent/internal/grpcclient"
 	"github.com/clankhost/clank-agent/internal/logs"
+	"github.com/clankhost/clank-agent/internal/proxyupdate"
 	"github.com/clankhost/clank-agent/internal/pty"
 	"github.com/clankhost/clank-agent/internal/selfupdate"
 	"github.com/clankhost/clank-agent/internal/sysinfo"
@@ -80,6 +81,8 @@ type CommandHandler struct {
 	// work tracks commands a self-update must not interrupt.
 	work workTracker
 
+	proxyUpdater *proxyupdate.Updater
+
 	// restart makes the agent shut down cleanly so that the service manager
 	// starts it again. Set by Agent.Run.
 	restart func()
@@ -116,6 +119,7 @@ func NewCommandHandler(dm *docker.Manager, b *build.Builder, d *deploy.Deployer,
 		logCollector:     lc,
 		buildSem:         make(chan struct{}, maxBuilds),
 		ptyMgr:           pty.NewManager(dm, nil),
+		proxyUpdater:     proxyupdate.New(dm),
 		pendingSpoolPath: filepath.Join(selfupdate.BinDir(), pendingResultsSpoolFile),
 	}
 	h.loadPendingResults()
@@ -1520,6 +1524,8 @@ func (h *CommandHandler) HandleMaintenance(ctx context.Context, stream grpcclien
 			cmd.GetRetentionCanaryId(),
 			cmd.GetRetentionCanaryImageRef(),
 		)
+	case clankv1.MaintenanceCommand_UPDATE_PROXY:
+		err = h.proxyUpdater.Update(ctx)
 	default:
 		err = fmt.Errorf("unknown maintenance action: %v", cmd.GetAction())
 	}

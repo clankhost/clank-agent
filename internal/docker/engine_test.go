@@ -17,7 +17,7 @@ import (
 
 // TestRealEngine exercises the Manager against the Docker Engine in DOCKER_HOST.
 // Mocks can't show that a given engine version accepts our requests, so run it
-// on the oldest and newest supported Docker when the client library changes:
+// on the oldest and newest supported Docker, on a throwaway host, when the client library changes:
 //
 //	CLANK_TEST_DOCKER=1 go test ./internal/docker -run TestRealEngine -v
 func TestRealEngine(t *testing.T) {
@@ -36,6 +36,7 @@ func TestRealEngine(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	refuseHostWithTraefik(ctx, t, m)
 	quiet := func(string) {}
 	const (
 		base   = "alpine:3.20"

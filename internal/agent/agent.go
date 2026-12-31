@@ -129,6 +129,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}()
 	a.rootCtx = ctx
+	// A deploy during the swap may have attached its network to the old Traefik.
+	a.handler.proxyUpdater.Reconnect = a.reconnectTraefikToProjectNetworks
 	a.handler.restart = cancel // the service manager starts the agent again
 	defer a.handler.CloseAllPTY()
 
@@ -498,12 +500,17 @@ func (a *Agent) confirmUpdateWhenHealthy(ctx context.Context) {
 func (a *Agent) collectInfo(ctx context.Context) (*sysinfo.Info, []sysinfo.ContainerStatus) {
 	info := sysinfo.Collect()
 	info.AgentVersion = a.agentVersion
+	info.ProxyLatestVersion = docker.TraefikLatestVersion()
+	info.ProxyUpdateError = a.handler.proxyUpdater.LastError()
 
 	// Collect managed container statuses for heartbeat with a bounded timeout
 	// so a slow Docker daemon never stalls the heartbeat loop.
 	var statuses []sysinfo.ContainerStatus
 	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	if traefik, err := a.dockerMgr.InspectTraefikConfig(listCtx); err == nil {
+		info.ProxyVersion = traefik.Version
+	}
 	managed, err := a.dockerMgr.ListManagedContainers(listCtx)
 	if err == nil {
 		for _, c := range managed {

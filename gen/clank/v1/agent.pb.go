@@ -129,6 +129,8 @@ const (
 	MaintenanceCommand_PREVIEW_DOCKER_CLEANUP  MaintenanceCommand_Action = 0
 	MaintenanceCommand_APPLY_DOCKER_CLEANUP    MaintenanceCommand_Action = 1
 	MaintenanceCommand_CREATE_RETENTION_CANARY MaintenanceCommand_Action = 2
+	// Replace Traefik with proxy_latest_version, or keep the old one if a site breaks.
+	MaintenanceCommand_UPDATE_PROXY MaintenanceCommand_Action = 3
 )
 
 // Enum value maps for MaintenanceCommand_Action.
@@ -137,11 +139,13 @@ var (
 		0: "PREVIEW_DOCKER_CLEANUP",
 		1: "APPLY_DOCKER_CLEANUP",
 		2: "CREATE_RETENTION_CANARY",
+		3: "UPDATE_PROXY",
 	}
 	MaintenanceCommand_Action_value = map[string]int32{
 		"PREVIEW_DOCKER_CLEANUP":  0,
 		"APPLY_DOCKER_CLEANUP":    1,
 		"CREATE_RETENTION_CANARY": 2,
+		"UPDATE_PROXY":            3,
 	}
 )
 
@@ -454,8 +458,14 @@ type SystemInfo struct {
 	// "not installed" from "installed but disconnected").
 	TailscaleCliAvailable bool     `protobuf:"varint,11,opt,name=tailscale_cli_available,json=tailscaleCliAvailable,proto3" json:"tailscale_cli_available,omitempty"`
 	Capabilities          []string `protobuf:"bytes,12,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Traefik version running on this server, empty if unknown.
+	ProxyVersion string `protobuf:"bytes,13,opt,name=proxy_version,json=proxyVersion,proto3" json:"proxy_version,omitempty"`
+	// Traefik version this agent was tested with and would update to.
+	ProxyLatestVersion string `protobuf:"bytes,14,opt,name=proxy_latest_version,json=proxyLatestVersion,proto3" json:"proxy_latest_version,omitempty"`
+	// Why the last Traefik update since the agent started was undone, if it was.
+	ProxyUpdateError string `protobuf:"bytes,15,opt,name=proxy_update_error,json=proxyUpdateError,proto3" json:"proxy_update_error,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SystemInfo) Reset() {
@@ -570,6 +580,27 @@ func (x *SystemInfo) GetCapabilities() []string {
 		return x.Capabilities
 	}
 	return nil
+}
+
+func (x *SystemInfo) GetProxyVersion() string {
+	if x != nil {
+		return x.ProxyVersion
+	}
+	return ""
+}
+
+func (x *SystemInfo) GetProxyLatestVersion() string {
+	if x != nil {
+		return x.ProxyLatestVersion
+	}
+	return ""
+}
+
+func (x *SystemInfo) GetProxyUpdateError() string {
+	if x != nil {
+		return x.ProxyUpdateError
+	}
+	return ""
 }
 
 type AgentMessage struct {
@@ -3913,7 +3944,7 @@ const file_clank_v1_agent_proto_rawDesc = "" +
 	"\rrenewal_token\x18\v \x01(\tR\frenewalToken\x126\n" +
 	"\x17credential_expires_unix\x18\f \x01(\x03R\x15credentialExpiresUnix\x12'\n" +
 	"\x0fauth_generation\x18\r \x01(\x03R\x0eauthGeneration\x12)\n" +
-	"\x10renewal_endpoint\x18\x0e \x01(\tR\x0frenewalEndpoint\"\x9f\x03\n" +
+	"\x10renewal_endpoint\x18\x0e \x01(\tR\x0frenewalEndpoint\"\xa4\x04\n" +
 	"\n" +
 	"SystemInfo\x12\x1a\n" +
 	"\bhostname\x18\x01 \x01(\tR\bhostname\x12\x0e\n" +
@@ -3928,7 +3959,10 @@ const file_clank_v1_agent_proto_rawDesc = "" +
 	"\x12tailscale_hostname\x18\n" +
 	" \x01(\tR\x11tailscaleHostname\x126\n" +
 	"\x17tailscale_cli_available\x18\v \x01(\bR\x15tailscaleCliAvailable\x12\"\n" +
-	"\fcapabilities\x18\f \x03(\tR\fcapabilities\"\xdf\x05\n" +
+	"\fcapabilities\x18\f \x03(\tR\fcapabilities\x12#\n" +
+	"\rproxy_version\x18\r \x01(\tR\fproxyVersion\x120\n" +
+	"\x14proxy_latest_version\x18\x0e \x01(\tR\x12proxyLatestVersion\x12,\n" +
+	"\x12proxy_update_error\x18\x0f \x01(\tR\x10proxyUpdateError\"\xdf\x05\n" +
 	"\fAgentMessage\x123\n" +
 	"\theartbeat\x18\x01 \x01(\v2\x13.clank.v1.HeartbeatH\x00R\theartbeat\x12C\n" +
 	"\x0fdeploy_progress\x18\x02 \x01(\v2\x18.clank.v1.DeployProgressH\x00R\x0edeployProgress\x12@\n" +
@@ -4189,7 +4223,7 @@ const file_clank_v1_agent_proto_rawDesc = "" +
 	"\rpublic_status\x18\t \x01(\tR\fpublicStatus\x1a>\n" +
 	"\x10DiagnosticsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa2\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb4\x03\n" +
 	"\x12MaintenanceCommand\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12;\n" +
@@ -4197,11 +4231,12 @@ const file_clank_v1_agent_proto_rawDesc = "" +
 	"\x16keep_successful_images\x18\x03 \x01(\x05R\x14keepSuccessfulImages\x120\n" +
 	"\x14protected_image_refs\x18\x04 \x03(\tR\x12protectedImageRefs\x12.\n" +
 	"\x13retention_canary_id\x18\x05 \x01(\tR\x11retentionCanaryId\x12;\n" +
-	"\x1aretention_canary_image_ref\x18\x06 \x01(\tR\x17retentionCanaryImageRef\"[\n" +
+	"\x1aretention_canary_image_ref\x18\x06 \x01(\tR\x17retentionCanaryImageRef\"m\n" +
 	"\x06Action\x12\x1a\n" +
 	"\x16PREVIEW_DOCKER_CLEANUP\x10\x00\x12\x18\n" +
 	"\x14APPLY_DOCKER_CLEANUP\x10\x01\x12\x1b\n" +
-	"\x17CREATE_RETENTION_CANARY\x10\x02\"\x81\x04\n" +
+	"\x17CREATE_RETENTION_CANARY\x10\x02\x12\x10\n" +
+	"\fUPDATE_PROXY\x10\x03\"\x81\x04\n" +
 	"\rBackupCommand\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12\x1b\n" +

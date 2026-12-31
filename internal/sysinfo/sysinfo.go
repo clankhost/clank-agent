@@ -38,6 +38,11 @@ type Info struct {
 	TailscaleIP           string
 	TailscaleHostname     string
 	TailscaleCLIAvailable bool
+
+	// Filled in by the agent, see proxyupdate.
+	ProxyVersion       string
+	ProxyLatestVersion string
+	ProxyUpdateError   string
 }
 
 // ContainerStatus describes a managed container (for heartbeat reporting).
