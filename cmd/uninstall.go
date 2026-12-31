@@ -93,6 +93,13 @@ func runUninstall(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// With the agent stopped, nothing else removes its certificate helper.
+	if mgr, err := docker.NewManager(); err == nil {
+		if err := mgr.EndTraefikNudge(context.Background()); err != nil {
+			fmt.Printf("  ⚠ Could not remove the certificate helper container: %v\n", err)
+		}
+	}
+
 	// 3. Remove binary and install directory
 	if err := os.RemoveAll(installDir); err != nil {
 		fmt.Printf("  ⚠ Could not remove %s: %v\n", installDir, err)

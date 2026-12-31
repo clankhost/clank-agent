@@ -11,6 +11,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 )
 
 const (
@@ -345,10 +346,6 @@ const traefikNudgeName = "clank-traefik-nudge"
 // is one change, and so one request for each certificate, per call. Unlike
 // restarting Traefik, it doesn't interrupt any site.
 func (m *Manager) NudgeTraefik(ctx context.Context) error {
-	if removed, err := m.removeTraefikNudge(ctx); removed || err != nil {
-		return err
-	}
-
 	// Traefik's own image is on this host for sure, whatever version it is.
 	traefik, err := m.InspectTraefikConfig(ctx)
 	if err != nil {
@@ -356,6 +353,10 @@ func (m *Manager) NudgeTraefik(ctx context.Context) error {
 	}
 	if !traefik.Running {
 		return errors.New("traefik is not running")
+	}
+
+	if wasRunning, err := m.removeTraefikNudge(ctx); wasRunning || err != nil {
+		return err
 	}
 
 	config, hostConfig, networkConfig := traefikNudgeConfig(traefik.ImageID)
@@ -379,18 +380,23 @@ func (m *Manager) EndTraefikNudge(ctx context.Context) error {
 	return err
 }
 
-func (m *Manager) removeTraefikNudge(ctx context.Context) (bool, error) {
-	id, _, err := m.FindContainerByName(ctx, traefikNudgeName)
+// removeTraefikNudge reports whether the container was running. Removing one
+// that wasn't doesn't change Traefik's routes.
+func (m *Manager) removeTraefikNudge(ctx context.Context) (wasRunning bool, err error) {
+	found, err := m.listContainers(ctx, client.ContainerListOptions{
+		All:     true,
+		Filters: make(client.Filters).Add("name", "^/"+traefikNudgeName+"$"),
+	})
 	if err != nil {
 		return false, fmt.Errorf("checking for the nudge container: %w", err)
 	}
-	if id == "" {
+	if len(found) == 0 {
 		return false, nil
 	}
-	if err := m.forceRemoveContainer(ctx, id); err != nil {
+	if err := m.forceRemoveContainer(ctx, found[0].ID); err != nil {
 		return false, fmt.Errorf("removing the nudge container: %w", err)
 	}
-	return true, nil
+	return found[0].State == container.StateRunning, nil
 }
 
 func traefikNudgeConfig(image string) (*container.Config, *container.HostConfig, *network.NetworkingConfig) {

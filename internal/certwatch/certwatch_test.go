@@ -17,6 +17,7 @@ type fakeDocker struct {
 	containers []docker.ContainerInfo
 	nudges     int
 	ended      int
+	endErr     error
 	err        error
 }
 
@@ -24,7 +25,7 @@ func (f *fakeDocker) ListManagedContainers(context.Context) ([]docker.ContainerI
 	return f.containers, nil
 }
 func (f *fakeDocker) NudgeTraefik(context.Context) error    { f.nudges++; return f.err }
-func (f *fakeDocker) EndTraefikNudge(context.Context) error { f.ended++; return nil }
+func (f *fakeDocker) EndTraefikNudge(context.Context) error { f.ended++; return f.endErr }
 
 func app(state, host string) docker.ContainerInfo {
 	return docker.ContainerInfo{State: state, Labels: map[string]string{
@@ -209,6 +210,21 @@ func TestCleansUpOnceNothingIsMissing(t *testing.T) {
 	w.run(time.Hour)
 	if w.docker.ended != 1 {
 		t.Fatalf("ended = %d after the certificate arrived, want 1", w.docker.ended)
+	}
+}
+
+func TestCleansUpAfterAnEarlierAgentAndTriesAgain(t *testing.T) {
+	w := newWorld()
+	w.docker.containers = nil
+	w.docker.endErr = errors.New("docker is busy")
+	w.run(3 * checkInterval)
+	if w.docker.ended != 3 {
+		t.Fatalf("ended = %d while cleaning up fails, want 3", w.docker.ended)
+	}
+	w.docker.endErr = nil
+	w.run(time.Hour)
+	if w.docker.ended != 4 {
+		t.Fatalf("ended = %d, want one more", w.docker.ended)
 	}
 }
 

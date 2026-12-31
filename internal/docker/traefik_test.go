@@ -325,14 +325,14 @@ func TestNudgeTraefik_UsesTheImageTraefikRuns(t *testing.T) {
 		Image  string
 		Labels map[string]string
 	}
-	started, running, exists, removed := false, true, false, false
+	started, running, removed, helper := false, true, false, ""
 	mgr := newTestDockerManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/containers/json"):
 			if strings.Contains(r.URL.RawQuery, traefikNudgeName) {
-				if exists {
-					_, _ = w.Write([]byte(`[{"Id":"nudge-id","Names":["/clank-traefik-nudge"]}]`))
+				if helper != "" {
+					_, _ = w.Write([]byte(`[{"Id":"nudge-id","Names":["/clank-traefik-nudge"],"State":"` + helper + `"}]`))
 				} else {
 					_, _ = w.Write([]byte(`[]`))
 				}
@@ -370,13 +370,27 @@ func TestNudgeTraefik_UsesTheImageTraefikRuns(t *testing.T) {
 	}
 
 	// Starting and stopping would each make Traefik ask, so one call does one.
-	started, exists = false, true
+	started, helper = false, "running"
 	if err := mgr.NudgeTraefik(context.Background()); err != nil || !removed || started {
 		t.Fatalf("second nudge: err = %v, removed = %v, started = %v, want only a removal", err, removed, started)
 	}
 
-	running, started, exists = false, false, false
-	if err := mgr.NudgeTraefik(context.Background()); err == nil || started {
-		t.Fatalf("err = %v, started = %v with Traefik stopped, want an error and no container", err, started)
+	// Removing a stopped one changes no routes, so it takes a new one.
+	removed, helper = false, "exited"
+	if err := mgr.NudgeTraefik(context.Background()); err != nil || !removed || !started {
+		t.Fatalf("stopped helper: err = %v, removed = %v, started = %v, want it replaced", err, removed, started)
+	}
+
+	running, started, removed, helper = false, false, false, "running"
+	if err := mgr.NudgeTraefik(context.Background()); err == nil || started || removed {
+		t.Fatalf("Traefik stopped: err = %v, started = %v, removed = %v, want only an error", err, started, removed)
+	}
+
+	if err := mgr.EndTraefikNudge(context.Background()); err != nil || !removed {
+		t.Fatalf("EndTraefikNudge: err = %v, removed = %v", err, removed)
+	}
+	removed, helper = false, ""
+	if err := mgr.EndTraefikNudge(context.Background()); err != nil || removed {
+		t.Fatalf("EndTraefikNudge with nothing there: err = %v, removed = %v", err, removed)
 	}
 }
