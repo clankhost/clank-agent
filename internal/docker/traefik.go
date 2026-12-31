@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
@@ -365,7 +366,9 @@ func (m *Manager) NudgeTraefik(ctx context.Context) error {
 		return fmt.Errorf("creating nudge container: %w", err)
 	}
 	if err := m.StartContainer(ctx, resp.ID); err != nil {
-		_ = m.forceRemoveContainer(context.WithoutCancel(ctx), resp.ID)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = m.forceRemoveContainer(cleanupCtx, resp.ID)
 		return fmt.Errorf("starting nudge container: %w", err)
 	}
 	return nil
